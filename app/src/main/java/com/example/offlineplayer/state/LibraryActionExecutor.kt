@@ -16,11 +16,12 @@ class LibraryActionExecutor {
 
     fun execute(state: LibraryState, action: LibraryAction): LibraryState = when (action) {
         LibraryAction.RefreshRequested -> state.copy(
-            isLoading = true,
-            error = null,
-            loadRequestId = state.loadRequestId + 1
+            isRefreshing = true,
+            refreshRequestId = state.refreshRequestId + 1
         )
 
+        // Удаление и отмена применяются сразу, не дожидаясь репозитория: строка уезжает
+        // вместе с жестом свайпа. Репозиторий потом пришлёт тот же список.
         is LibraryAction.DeleteClicked -> {
             val media = state.items.firstOrNull { it.id == action.id }
             if (media == null) {
@@ -37,30 +38,18 @@ class LibraryActionExecutor {
 
         LibraryAction.UndoOfferDismissed -> state.copy(lastDeleted = null)
 
-        is LibraryAction.MediaSaved -> state.copy(items = state.items.with(action.media))
+        is LibraryAction.LibraryChanged -> state.copy(
+            items = action.items.sortedByDescending { it.downloadedAt },
+            isLoading = false
+        )
 
-        LibraryAction.ErrorDismissed -> state.copy(error = null)
-
-        // Ответ на устаревший запрос игнорируется целиком: ни список, ни индикатор не трогаем.
-        is LibraryAction.ListLoaded ->
-            if (action.requestId < state.loadRequestId) {
+        // Завершение устаревшего обновления не гасит индикатор: более новое ещё идёт.
+        is LibraryAction.RefreshFinished ->
+            if (action.requestId < state.refreshRequestId) {
                 state
             } else {
-                state.copy(
-                    items = action.items.sortedByDescending { it.downloadedAt },
-                    isLoading = false,
-                    error = null
-                )
+                state.copy(isRefreshing = false)
             }
-
-        is LibraryAction.LoadFailed ->
-            if (action.requestId < state.loadRequestId) {
-                state
-            } else {
-                state.copy(isLoading = false, error = action.message)
-            }
-
-        is LibraryAction.PersistFailed -> state.copy(error = action.message)
     }
 
     /** Вставка или замена по id с сохранением порядка «новые сверху». */

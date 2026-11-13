@@ -14,11 +14,11 @@ import java.util.UUID
  * список скачанного — данные пользователя, их нельзя терять при очистке кэша.
  *
  * Компонент:
- * - Вход: вызовы `add`, `remove`, `updateProgress`, `load`, `save`.
+ * - Вход: вызовы `add`, `remove`, `replaceAll`, `updateProgress`, `load`, `save`.
  * - Выход: `items` (копия списка только для чтения), записи в лог.
  * - Конфигурация: путь к файлу [storageFile].
- * - Зависимости: логгер. Не потокобезопасен: ходить в него нужно из одного потока
- *   (так и делает [com.example.offlineplayer.service.StorageLibraryService]).
+ * - Зависимости: логгер. Синхронный и не потокобезопасный: в приложении к нему ходят только
+ *   через [MediaCache], который уводит работу на IO и пускает по одной корутине за раз.
  */
 class MediaStorage(private val storageFile: File) {
 
@@ -62,6 +62,18 @@ class MediaStorage(private val storageFile: File) {
         return true
     }
 
+    /** Заменяет весь список разом: так кэш записывает результат синхронизации с сервером. */
+    fun replaceAll(items: List<SavedMedia>) {
+        _items.clear()
+        _items.addAll(items)
+        log.debug("replaceAll: {} items", _items.size)
+    }
+
+    /**
+     * Пишет список в файл. Ошибку записи не глотает: вызывающий должен узнать, что данные
+     * не сохранились, и сказать об этом пользователю.
+     */
+    @Throws(IOException::class)
     fun save() {
         log.info("save: start, {} items", _items.size)
         try {
@@ -69,10 +81,15 @@ class MediaStorage(private val storageFile: File) {
             log.info("save: done, {} bytes", storageFile.length())
         } catch (e: IOException) {
             log.error("save: failed", e)
+            throw e
         }
     }
 
-    /** Загружает список из файла. Отсутствующий файл или битые записи — не ошибка. */
+    /**
+     * Загружает список из файла. Отсутствующий файл или битые записи — не ошибка;
+     * ошибка чтения самого файла ([IOException]) пробрасывается.
+     */
+    @Throws(IOException::class)
     fun load() {
         log.info("load: start")
         _items.clear()

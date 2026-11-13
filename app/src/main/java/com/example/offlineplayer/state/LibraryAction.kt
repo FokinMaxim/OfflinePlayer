@@ -9,30 +9,23 @@ import java.util.UUID
  */
 sealed interface LibraryAction {
 
-    // Действия пользователя и системы
+    // Действия пользователя
 
-    /** Перечитать список с диска: при старте и по кнопке «Обновить». */
+    /** Забрать список с сервера: кнопка «Обновить». */
     data object RefreshRequested : LibraryAction
 
     data class DeleteClicked(val id: UUID) : LibraryAction
 
-    /** Несёт саму запись, чтобы действие целиком описывало намерение и сервису не пришлось гадать. */
+    /** Несёт саму запись, чтобы действие целиком описывало намерение. */
     data class UndoDeleteClicked(val media: SavedMedia) : LibraryAction
 
     data object UndoOfferDismissed : LibraryAction
 
-    /** Запись создана или изменена на экране редактирования. */
-    data class MediaSaved(val media: SavedMedia) : LibraryAction
+    // Ответы слоя данных
 
-    data object ErrorDismissed : LibraryAction
+    /** Репозиторий опубликовал новую версию списка (после чтения кэша или любого изменения). */
+    data class LibraryChanged(val items: List<SavedMedia>) : LibraryAction
 
-    // Ответы сервиса
-
-    data class ListLoaded(val requestId: Int, val items: List<SavedMedia>) : LibraryAction
-
-    // Ошибки
-
-    data class LoadFailed(val requestId: Int, val message: String) : LibraryAction
-
-    data class PersistFailed(val message: String) : LibraryAction
+    /** Обновление номер [requestId] закончилось — успешно или с ошибкой. */
+    data class RefreshFinished(val requestId: Int) : LibraryAction
 }

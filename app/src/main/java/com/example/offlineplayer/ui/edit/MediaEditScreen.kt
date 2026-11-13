@@ -67,11 +67,13 @@ private fun formatEpochMillis(epochMillis: Long): String =
  * Экран редактирования [SavedMedia]; [initial] == null — создание новой записи.
  * Про навигацию ничего не знает: выбор цвета открывается лямбдой [onPickColor], а результат
  * возвращается параметром [pickedColor] и подтверждается через [onPickedColorConsumed].
- * Состояние хранится здесь (своего ViewModel пока нет), поля переживают поворот через rememberSaveable.
+ * Черновик полей хранится здесь и переживает поворот через rememberSaveable; загрузку записи
+ * и сохранение делает [MediaEditViewModel]. Пока [isSaving], кнопка неактивна.
  */
 @Composable
 fun MediaEditScreen(
     initial: SavedMedia?,
+    isSaving: Boolean,
     onSave: (SavedMedia) -> Unit,
     onPickColor: (current: Color) -> Unit,
     pickedColor: Color?,
@@ -131,7 +133,7 @@ fun MediaEditScreen(
         }
 
         Button(
-            enabled = canSave,
+            enabled = canSave && !isSaving,
             onClick = {
                 parsedUrl?.let { validUrl ->
                     val edited = initial?.copy(
@@ -154,7 +156,7 @@ fun MediaEditScreen(
             },
             modifier = Modifier.fillMaxWidth()
         ) {
-            Text("Сохранить")
+            Text(if (isSaving) "Сохранение…" else "Сохранить")
         }
     }
 }
@@ -314,6 +316,7 @@ private fun MediaEditScreenPreview() {
     OfflinePlayerTheme {
         MediaEditScreen(
             initial = SavedMedia(url = URI.create("https://youtu.be/abc"), title = "Preview title"),
+            isSaving = false,
             onSave = {},
             onPickColor = {},
             pickedColor = null,
@@ -328,6 +331,7 @@ private fun MediaEditScreenNewPreview() {
     OfflinePlayerTheme {
         MediaEditScreen(
             initial = null,
+            isSaving = false,
             onSave = {},
             onPickColor = {},
             pickedColor = null,
@@ -347,6 +351,7 @@ private fun MediaEditScreenAdaptivePreview() {
                 type = MediaType.Music,
                 isWatched = true
             ),
+            isSaving = false,
             onSave = {},
             onPickColor = {},
             pickedColor = null,

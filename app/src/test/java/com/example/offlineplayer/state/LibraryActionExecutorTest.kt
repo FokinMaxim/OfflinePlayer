@@ -53,64 +53,50 @@ class LibraryActionExecutorTest {
     }
 
     @Test
-    fun `saving replaces an existing item and keeps newest first`() {
+    fun `changed library is sorted newest first and ends the first load`() {
+        val before = LibraryState(isLoading = true)
+
+        val after = executor.execute(before, LibraryAction.LibraryChanged(listOf(a, c, b)))
+
+        assertEquals(listOf(c, b, a), after.items)
+        assertFalse(after.isLoading)
+    }
+
+    @Test
+    fun `changed library replaces an edited item`() {
         val before = LibraryState(items = listOf(b, a))
 
-        val after = executor.execute(before, LibraryAction.MediaSaved(a.copy(title = "a-edited")))
+        val after = executor.execute(before, LibraryAction.LibraryChanged(listOf(a.copy(title = "a-edited"), b)))
 
         assertEquals(listOf("b", "a-edited"), after.items.map { it.title })
     }
 
     @Test
-    fun `saving a new item inserts it by download time`() {
-        val before = LibraryState(items = listOf(b, a))
+    fun `refresh turns the indicator on and numbers the request`() {
+        val after = executor.execute(LibraryState(), LibraryAction.RefreshRequested)
 
-        val after = executor.execute(before, LibraryAction.MediaSaved(c))
-
-        assertEquals(listOf(c, b, a), after.items)
+        assertTrue(after.isRefreshing)
+        assertEquals(1, after.refreshRequestId)
     }
 
     @Test
-    fun `refresh starts loading and numbers the request`() {
-        val after = executor.execute(LibraryState(error = "old"), LibraryAction.RefreshRequested)
+    fun `finish of the latest refresh turns the indicator off`() {
+        val before = LibraryState(isRefreshing = true, refreshRequestId = 2)
 
-        assertTrue(after.isLoading)
-        assertEquals(1, after.loadRequestId)
-        assertNull(after.error)
+        assertFalse(executor.execute(before, LibraryAction.RefreshFinished(2)).isRefreshing)
     }
 
     @Test
-    fun `loaded list is sorted and stops loading`() {
-        val before = LibraryState(isLoading = true, loadRequestId = 1)
+    fun `finish of a stale refresh is ignored`() {
+        val before = LibraryState(items = listOf(c), isRefreshing = true, refreshRequestId = 2)
 
-        val after = executor.execute(before, LibraryAction.ListLoaded(1, listOf(a, c, b)))
-
-        assertEquals(listOf(c, b, a), after.items)
-        assertFalse(after.isLoading)
+        assertSame(before, executor.execute(before, LibraryAction.RefreshFinished(1)))
     }
 
     @Test
-    fun `load failure stops loading and keeps the message`() {
-        val before = LibraryState(isLoading = true, loadRequestId = 1)
+    fun `undo offer can be dismissed`() {
+        val after = executor.execute(LibraryState(lastDeleted = a), LibraryAction.UndoOfferDismissed)
 
-        val after = executor.execute(before, LibraryAction.LoadFailed(1, "нет доступа"))
-
-        assertEquals("нет доступа", after.error)
-        assertFalse(after.isLoading)
-    }
-
-    @Test
-    fun `answer to a stale request is ignored`() {
-        val before = LibraryState(items = listOf(c), isLoading = true, loadRequestId = 2)
-
-        assertSame(before, executor.execute(before, LibraryAction.ListLoaded(1, listOf(a))))
-        assertSame(before, executor.execute(before, LibraryAction.LoadFailed(1, "поздно")))
-    }
-
-    @Test
-    fun `error can be dismissed`() {
-        val after = executor.execute(LibraryState(error = "x"), LibraryAction.ErrorDismissed)
-
-        assertNull(after.error)
+        assertNull(after.lastDeleted)
     }
 }

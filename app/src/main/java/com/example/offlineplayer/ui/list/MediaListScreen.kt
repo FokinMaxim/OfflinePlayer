@@ -31,7 +31,10 @@ import androidx.compose.ui.unit.sp
 import com.example.offlineplayer.media.SavedMedia
 import com.example.offlineplayer.state.LibraryAction
 import com.example.offlineplayer.state.LibraryState
+import com.example.offlineplayer.ui.ObserveEvents
 import com.example.offlineplayer.ui.theme.OfflinePlayerTheme
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.emptyFlow
 import java.net.URI
 
 /**
@@ -39,7 +42,7 @@ import java.net.URI
  * никуда не ходит: любое изменение — через [onAction], переходы на другие экраны — через лямбды.
  *
  * Компонент:
- * - Вход: [LibraryState].
+ * - Вход: [LibraryState]; разовые события [events] (ошибки — снекбаром, один раз).
  * - Выход: пиксели; [LibraryAction] через [onAction]; запросы переходов [onAdd] и [onEdit].
  * - Конфигурация: нет.
  * - Зависимости: нет (локальное UI-состояние вроде `SnackbarHostState` правдой о данных не является).
@@ -48,6 +51,7 @@ import java.net.URI
 @Composable
 fun MediaListScreen(
     state: LibraryState,
+    events: Flow<LibraryEvent>,
     onAction: (LibraryAction) -> Unit,
     onAdd: () -> Unit,
     onEdit: (SavedMedia) -> Unit,
@@ -74,11 +78,10 @@ fun MediaListScreen(
         }
     }
 
-    val error = state.error
-    LaunchedEffect(error) {
-        if (error != null) {
-            snackbarHostState.showSnackbar(error)
-            onAction(LibraryAction.ErrorDismissed)
+    // Ошибка — событие, а не состояние: показывается один раз и после поворота не возвращается.
+    ObserveEvents(events) { event ->
+        when (event) {
+            is LibraryEvent.ShowError -> snackbarHostState.showSnackbar(event.message)
         }
     }
 
@@ -129,7 +132,7 @@ fun MediaListScreen(
                 }
             }
 
-            if (state.isLoading && state.items.isNotEmpty()) {
+            if (state.isRefreshing) {
                 LinearProgressIndicator(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -149,7 +152,13 @@ private val previewItems = listOf(
 @Composable
 private fun MediaListScreenPreview() {
     OfflinePlayerTheme {
-        MediaListScreen(state = LibraryState(items = previewItems), onAction = {}, onAdd = {}, onEdit = {})
+        MediaListScreen(
+            state = LibraryState(items = previewItems, isRefreshing = true),
+            events = emptyFlow(),
+            onAction = {},
+            onAdd = {},
+            onEdit = {}
+        )
     }
 }
 
@@ -157,7 +166,7 @@ private fun MediaListScreenPreview() {
 @Composable
 private fun MediaListScreenEmptyPreview() {
     OfflinePlayerTheme {
-        MediaListScreen(state = LibraryState(), onAction = {}, onAdd = {}, onEdit = {})
+        MediaListScreen(state = LibraryState(), events = emptyFlow(), onAction = {}, onAdd = {}, onEdit = {})
     }
 }
 
@@ -165,6 +174,6 @@ private fun MediaListScreenEmptyPreview() {
 @Composable
 private fun MediaListScreenLoadingPreview() {
     OfflinePlayerTheme {
-        MediaListScreen(state = LibraryState(isLoading = true), onAction = {}, onAdd = {}, onEdit = {})
+        MediaListScreen(state = LibraryState(isLoading = true), events = emptyFlow(), onAction = {}, onAdd = {}, onEdit = {})
     }
 }

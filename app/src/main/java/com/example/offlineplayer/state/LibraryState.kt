@@ -4,20 +4,24 @@ import com.example.offlineplayer.media.SavedMedia
 
 /**
  * Состояние экрана «Библиотека»: единственный источник правды о том, что сейчас на экране.
+ * Разовых событий (ошибок для снекбара) здесь нет: они идут отдельным потоком
+ * [com.example.offlineplayer.ui.list.LibraryEvent], иначе после поворота показались бы снова.
  *
  * Компонент:
- * - Вход: новое состояние от [LibraryActionExecutor], через [LibraryStore].
- * - Выход: слепок состояния, на который подписано представление (`StateFlow` в [LibraryStore]).
+ * - Вход: новое состояние от [LibraryActionExecutor] через [com.example.offlineplayer.ui.list.LibraryViewModel].
+ * - Выход: слепок состояния, на который подписан экран.
  * - Конфигурация: нет.
  * - Зависимости: нет.
  */
 data class LibraryState(
     /** Всегда отсортирован: новые скачанные сверху. */
     val items: List<SavedMedia> = emptyList(),
+    /** Кэш ещё не прочитан ни разу. */
     val isLoading: Boolean = false,
-    val error: String? = null,
+    /** Идёт обновление с сервера; список при этом остаётся на экране. */
+    val isRefreshing: Boolean = false,
     /** Последняя удалённая запись; пока она не null, пользователю предлагается «Отменить». */
     val lastDeleted: SavedMedia? = null,
-    /** Номер последнего запрошенного чтения; ответы с меньшим номером устарели. */
-    val loadRequestId: Int = 0
+    /** Номер последнего запрошенного обновления; завершения с меньшим номером устарели. */
+    val refreshRequestId: Int = 0
 )

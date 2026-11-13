@@ -17,7 +17,7 @@ class MainActivity : ComponentActivity() {
         val graph = (application as OfflinePlayerApp).graph
         setContent {
             OfflinePlayerTheme {
-                OfflinePlayerNavHost(store = graph.libraryStore, modifier = Modifier.fillMaxSize())
+                OfflinePlayerNavHost(viewModelFactory = graph.viewModelFactory, modifier = Modifier.fillMaxSize())
             }
         }
     }
