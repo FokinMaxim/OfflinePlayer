@@ -24,6 +24,9 @@ val SavedMedia.json: JSONObject
         put("downloadedAtEpochMillis", downloadedAt.toEpochMilli())
         put("isFavorite", isFavorite)
         put("isWatched", isWatched)
+        if (changedAt != downloadedAt) {
+            put("changedAtEpochMillis", changedAt.toEpochMilli())
+        }
         if (isOnlyAudio != (type != MediaType.Video)) {
             put("isOnlyAudio", isOnlyAudio)
         }
@@ -58,6 +61,11 @@ fun SavedMedia.Companion.parse(json: JSONObject): SavedMedia? = runCatching { //
     val downloadedAt = (json.opt("downloadedAtEpochMillis") as? Number)
         ?.let { Instant.ofEpochMilli(it.toLong()) }
         ?: return null
+
+    // Необязательное: в файлах до ДЗ 7 его нет, тогда запись не менялась с момента скачивания.
+    val changedAt = (json.opt("changedAtEpochMillis") as? Number)
+        ?.let { Instant.ofEpochMilli(it.toLong()) }
+        ?: downloadedAt
 
     val isOnlyAudio = if (json.has("isOnlyAudio")) {
         json.optBoolean("isOnlyAudio", type != MediaType.Video)
@@ -103,6 +111,7 @@ fun SavedMedia.Companion.parse(json: JSONObject): SavedMedia? = runCatching { //
         isOnlyAudio = isOnlyAudio,
         position = position,
         downloadedAt = downloadedAt,
+        changedAt = changedAt,
         downloadStatus = downloadStatus,
         sourceTitle = sourceTitle,
         isFavorite = isFavorite,

@@ -1,25 +1,27 @@
 package com.example.offlineplayer.network
 
-import com.example.offlineplayer.media.SavedMedia
 import java.io.IOException
-import java.util.UUID
 
 /**
  * Сервер синхронизации медиатеки. Сами файлы живут только на телефоне; на сервер уходят
  * метаданные (название, ссылка, позиция, метки), чтобы библиотека была видна на других устройствах.
  *
- * Все функции — suspend и main-safe. Сетевая ошибка приходит как [IOException].
+ * Говорит на языке сервера — [StorageObjectDto]; во что превращается payload, решает слой данных.
+ * Ревизию (оптимистичную блокировку) реализация ведёт сама: вызывающему о ней знать не нужно.
+ *
+ * Все функции — suspend и main-safe. Ошибки — [IOException]: обрыв сети или таймаут,
+ * [AuthException] (401), [OutdatedRevisionException], [ServerException] (остальные ответы с ошибкой).
  */
 interface MediaApi {
-    /** Список, который хранится на сервере. */
+    /** Все объекты пользователя на сервере. Запоминает ревизию для следующего [sync]. */
     @Throws(IOException::class)
-    suspend fun fetchLibrary(): List<SavedMedia>
+    suspend fun fetchAll(): List<StorageObjectDto>
 
-    /** Отправить новую или изменённую запись. */
+    /**
+     * Синхронизация: отдать серверу полный набор объектов и получить согласованный.
+     * Объекты, которых нет в [objects], сервер **удалит** — поэтому набор собирают из свежего
+     * [fetchAll]. Если с тех пор данные изменили с другого устройства — [OutdatedRevisionException].
+     */
     @Throws(IOException::class)
-    suspend fun upload(media: SavedMedia)
-
-    /** Удалить запись на сервере. */
-    @Throws(IOException::class)
-    suspend fun delete(id: UUID)
+    suspend fun sync(objects: List<StorageObjectDto>): List<StorageObjectDto>
 }

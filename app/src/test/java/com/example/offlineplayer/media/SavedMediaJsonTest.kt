@@ -40,6 +40,7 @@ class SavedMediaJsonTest {
             title = "Test track",
             position = Position(progressSeconds = 42, durationSeconds = 210),
             downloadedAt = Instant.ofEpochMilli(1_700_000_000_123),
+            changedAt = Instant.ofEpochMilli(1_700_000_500_456),
             downloadStatus = DownloadStatus.Completed,
             sourceTitle = "Some Channel",
             isFavorite = true,
@@ -55,6 +56,7 @@ class SavedMediaJsonTest {
         val media = SavedMedia(url = URI.create("https://youtu.be/abc"), type = MediaType.Video, title = "Test")
         val json = media.json
         assertFalse(json.has("isOnlyAudio"))
+        assertFalse(json.has("changedAtEpochMillis"))
         assertFalse(json.has("downloadStatus"))
         assertFalse(json.has("durationSeconds"))
         assertFalse(json.has("sourceTitle"))
@@ -84,6 +86,13 @@ class SavedMediaJsonTest {
         assertEquals("Failed", json.getString("downloadStatus"))
         assertEquals(Color(0xFFDC322F).toArgb(), json.getInt("tagColor"))
         assertEquals(1_700_000_000_000, json.getLong("watchByEpochMillis"))
+    }
+
+    @Test
+    fun `file written before changedAt existed uses downloadedAt`() {
+        val parsed = SavedMedia.parse(validJson())
+
+        assertEquals(parsed?.downloadedAt, parsed?.changedAt)
     }
 
     @Test

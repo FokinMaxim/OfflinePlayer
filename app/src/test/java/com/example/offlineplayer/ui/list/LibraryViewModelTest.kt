@@ -5,6 +5,9 @@ import androidx.lifecycle.ViewModelStore
 import androidx.lifecycle.viewmodel.initializer
 import androidx.lifecycle.viewmodel.viewModelFactory
 import com.example.offlineplayer.data.DefaultMediaRepository
+import com.example.offlineplayer.data.DeviceIdStore
+import com.example.offlineplayer.data.PendingDeletions
+import com.example.offlineplayer.network.AuthException
 import com.example.offlineplayer.media.MediaCache
 import com.example.offlineplayer.media.MediaStorage
 import com.example.offlineplayer.state.LibraryAction
@@ -31,6 +34,7 @@ import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
 import java.io.File
+import java.time.Instant
 
 @OptIn(ExperimentalCoroutinesApi::class)
 class LibraryViewModelTest {
@@ -62,11 +66,23 @@ class LibraryViewModelTest {
     }
 
     @Test
+    fun `opening the library starts a sync`() = runTest {
+        val repository = FakeMediaRepository().apply { refreshDelays = listOf(1_000) }
+        val vm = viewModel(repository)
+        advanceTimeBy(500)
+
+        assertTrue(vm.state.value.isRefreshing)
+        advanceUntilIdle()
+        assertFalse(vm.state.value.isRefreshing)
+    }
+
+    @Test
     fun `failed refresh keeps the items and reports the error exactly once`() = runTest {
-        val repository = FakeMediaRepository(listOf(a)).apply { failRefresh = true }
+        val repository = FakeMediaRepository(listOf(a))
         val vm = viewModel(repository)
         val events = eventsOf(vm)
-        advanceUntilIdle()
+        advanceUntilIdle()                                 // синхронизация при открытии прошла
+        repository.failRefresh = true
 
         vm.onAction(LibraryAction.RefreshRequested)
         assertTrue(vm.state.value.isRefreshing)
@@ -81,8 +97,7 @@ class LibraryViewModelTest {
     @Test
     fun `error is not shown again to a new subscriber after rotation`() = runTest {
         val vm = viewModel(FakeMediaRepository(listOf(a)).apply { failRefresh = true })
-        vm.onAction(LibraryAction.RefreshRequested)
-        advanceUntilIdle()
+        advanceUntilIdle()                                 // синхронизация при открытии упала
 
         // Ошибка случилась, пока экрана не было (поворот): Channel её дождался.
         val firstScreen = vm.events.first()
@@ -96,8 +111,9 @@ class LibraryViewModelTest {
 
     @Test
     fun `slow answer to the first refresh does not turn the indicator off`() = runTest {
-        val repository = FakeMediaRepository().apply { refreshDelays = listOf(200, 2_000) }
+        val repository = FakeMediaRepository().apply { refreshDelays = listOf(0, 200, 2_000) }
         val vm = viewModel(repository)
+        advanceUntilIdle()                                 // синхронизация при открытии
 
         vm.onAction(LibraryAction.RefreshRequested)
         vm.onAction(LibraryAction.RefreshRequested)
@@ -116,8 +132,7 @@ class LibraryViewModelTest {
         val vm = ViewModelProvider(store, factory)[LibraryViewModel::class.java]
         val events = eventsOf(vm)
 
-        vm.onAction(LibraryAction.RefreshRequested)
-        advanceTimeBy(1_000)
+        advanceTimeBy(1_000)                               // синхронизация при открытии ещё идёт
         store.clear()                                      // экран закрыт насовсем → onCleared
         advanceUntilIdle()
 
@@ -144,10 +159,33 @@ class LibraryViewModelTest {
     }
 
     @Test
+    fun `background sync error is shown once with a clear message`() = runTest {
+        val repository = FakeMediaRepository(listOf(a))
+        val vm = viewModel(repository)
+        val events = eventsOf(vm)
+        advanceUntilIdle()
+
+        repository.failBackgroundSync(AuthException())
+        advanceUntilIdle()
+
+        val message = (events.single() as LibraryEvent.ShowError).message
+        assertTrue(message.contains("токен"))
+    }
+
+    @Test
     fun `record saved in the editor appears in the list by itself`() = runTest {
         // Настоящий репозиторий, общий для двух экранов, как в AppGraph.
         val file = File.createTempFile("library-vm", ".json").apply { deleteOnExit() }
-        val repository = DefaultMediaRepository(MediaCache(MediaStorage(file), mainRule.dispatcher), FakeMediaApi())
+        val idFile = File.createTempFile("device", ".id").apply { delete(); deleteOnExit() }
+        val deletionsFile = File.createTempFile("deletions", ".txt").apply { delete(); deleteOnExit() }
+        val repository = DefaultMediaRepository(
+            cache = MediaCache(MediaStorage(file), mainRule.dispatcher),
+            api = FakeMediaApi(),
+            deviceIdStore = DeviceIdStore(idFile, mainRule.dispatcher),
+            pendingDeletions = PendingDeletions(deletionsFile, mainRule.dispatcher),
+            clock = { Instant.ofEpochSecond(1_700_000_000) },
+            syncScope = backgroundScope
+        )
         val list = LibraryViewModel(repository, LibraryActionExecutor())
         val editor = MediaEditViewModel(mediaId = null, repository = repository)
         advanceUntilIdle()
@@ -155,6 +193,6 @@ class LibraryViewModelTest {
         editor.save(a)
         assertEquals(MediaEditEvent.Saved, editor.events.first())
 
-        assertEquals(listOf(a), list.state.value.items)    // без «Обновить»
+        assertEquals(listOf("a"), list.state.value.items.map { it.title })    // без «Обновить»
     }
 }

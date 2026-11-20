@@ -31,7 +31,8 @@ sealed interface LibraryEvent {
  * (умолчание `viewModelScope`) и отменяются, когда экран закрыт насовсем.
  *
  * Компонент:
- * - Вход: [LibraryAction] через [onAction]; новые версии списка из [MediaRepository.observeLibrary].
+ * - Вход: [LibraryAction] через [onAction]; новые версии списка из [MediaRepository.observeLibrary];
+ *   ошибки фоновой синхронизации из [MediaRepository.syncErrors].
  * - Выход: [state] — состояние экрана; [events] — разовые события (ошибки для снекбара).
  * - Конфигурация: нет.
  * - Зависимости: [repository], [executor].
@@ -53,6 +54,9 @@ class LibraryViewModel(
 
     init {
         observeLibrary()
+        observeSyncErrors()
+        // При открытии библиотеки — синхронизация с сервером: подтянуть правки с других устройств.
+        onAction(LibraryAction.RefreshRequested)
     }
 
     fun onAction(action: LibraryAction) {
@@ -87,6 +91,13 @@ class LibraryViewModel(
         }
     }
 
+    /** Ошибки синхронизации, которую репозиторий запустил сам после правки. */
+    private fun observeSyncErrors() {
+        viewModelScope.launch(CoroutineName("observe-sync-errors")) {
+            repository.syncErrors.collect { e -> _events.send(LibraryEvent.ShowError(e.toSyncMessage())) }
+        }
+    }
+
     private fun refresh(requestId: Int) {
         viewModelScope.launch(CoroutineName("refresh-library")) {
             try {
@@ -94,7 +105,7 @@ class LibraryViewModel(
             } catch (e: IOException) {
                 // Кэш не тронут, поэтому список на экране остаётся; пользователю — одно сообщение.
                 log.warn("refresh #{} failed", requestId, e)
-                _events.send(LibraryEvent.ShowError("Нет связи с сервером. Показаны данные с телефона"))
+                _events.send(LibraryEvent.ShowError(e.toSyncMessage()))
             }
             // Сюда не попадаем при отмене: CancellationException не ловится и летит дальше.
             onAction(LibraryAction.RefreshFinished(requestId))

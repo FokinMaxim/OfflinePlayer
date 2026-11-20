@@ -11,7 +11,7 @@ import java.util.UUID
  * Поля разбиты на три группы, как того требует задание:
  *  - обязательные без дефолта: [url], [title];
  *  - обязательные с разумным дефолтом: [type], [id], [isOnlyAudio], [position],
- *    [downloadedAt], [downloadStatus], [isFavorite], [isWatched], [tagColor];
+ *    [downloadedAt], [changedAt], [downloadStatus], [isFavorite], [isWatched], [tagColor];
  *  - по-настоящему необязательные (nullable): [sourceTitle], [watchByEpochMillis].
  *
  * Валидность [url], [downloadedAt] и [position] обеспечивается их типами и разбором JSON,
@@ -29,6 +29,9 @@ data class SavedMedia(
     val position: Position = Position(),
     // Миллисекундная точность: в JSON время хранится в миллисекундах, иначе round-trip не равен оригиналу.
     val downloadedAt: Instant = Instant.ofEpochMilli(System.currentTimeMillis()),
+    // Когда запись последний раз меняли. По этому времени сервер решает, чья версия новее
+    // при синхронизации; ставит его репозиторий при каждом сохранении.
+    val changedAt: Instant = downloadedAt,
     val downloadStatus: DownloadStatus = DownloadStatus.Queued,
     val sourceTitle: String? = null,
     val isFavorite: Boolean = false,
