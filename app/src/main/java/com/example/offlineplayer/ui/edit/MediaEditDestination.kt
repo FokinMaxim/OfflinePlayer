@@ -1,12 +1,19 @@
 package com.example.offlineplayer.ui.edit
 
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.safeDrawing
+import androidx.compose.foundation.layout.WindowInsetsSides
+import androidx.compose.foundation.layout.only
+import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.remember
@@ -26,7 +33,7 @@ import kotlinx.coroutines.flow.emptyFlow
  *
  * Компонент:
  * - Вход: [state]; [events] (сохранено, ошибка); выбранный цвет [pickedColor].
- * - Выход: пиксели; [onSave]; [onClose] — когда запись сохранена или не нашлась; [onPickColor].
+ * - Выход: пиксели; [onSave]; [onClose] — при возврате, сохранении или отсутствии записи; [onPickColor].
  * - Конфигурация: нет.
  * - Зависимости: нет.
  */
@@ -50,7 +57,19 @@ fun MediaEditDestination(
         }
     }
 
-    Scaffold(modifier = modifier, snackbarHost = { SnackbarHost(snackbarHostState) }) { innerPadding ->
+    Scaffold(
+        modifier = modifier,
+        topBar = {
+            TextButton(
+                onClick = onClose,
+                enabled = state !is MediaEditState.Editing || !state.isSaving,
+                modifier = Modifier.windowInsetsPadding(
+                    WindowInsets.safeDrawing.only(WindowInsetsSides.Top + WindowInsetsSides.Horizontal)
+                )
+            ) { Text("Назад") }
+        },
+        snackbarHost = { SnackbarHost(snackbarHostState) }
+    ) { innerPadding ->
         when (state) {
             MediaEditState.Loading -> Progress(Modifier.padding(innerPadding))
 
