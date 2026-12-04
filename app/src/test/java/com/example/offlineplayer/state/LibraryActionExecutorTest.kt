@@ -95,8 +95,24 @@ class LibraryActionExecutorTest {
 
     @Test
     fun `undo offer can be dismissed`() {
-        val after = executor.execute(LibraryState(lastDeleted = a), LibraryAction.UndoOfferDismissed)
+        val after = executor.execute(LibraryState(lastDeleted = a), LibraryAction.UndoOfferDismissed(a))
 
         assertNull(after.lastDeleted)
+    }
+
+    @Test
+    fun `progress of the running download gets into the state`() {
+        val progress = mapOf(a.id to 42)
+
+        val after = executor.execute(LibraryState(), LibraryAction.DownloadProgressChanged(progress))
+
+        assertEquals(progress, after.progressById)
+    }
+
+    @Test
+    fun `a click on the download button changes nothing by itself`() {
+        val before = LibraryState(items = listOf(a))
+
+        assertSame(before, executor.execute(before, LibraryAction.DownloadClicked(a)))
     }
 }

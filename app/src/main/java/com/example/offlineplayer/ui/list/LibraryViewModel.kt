@@ -3,6 +3,7 @@ package com.example.offlineplayer.ui.list
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.example.offlineplayer.data.MediaRepository
+import com.example.offlineplayer.download.MediaDownloads
 import com.example.offlineplayer.state.LibraryAction
 import com.example.offlineplayer.state.LibraryActionExecutor
 import com.example.offlineplayer.state.LibraryState
@@ -32,13 +33,14 @@ sealed interface LibraryEvent {
  *
  * Компонент:
  * - Вход: [LibraryAction] через [onAction]; новые версии списка из [MediaRepository.observeLibrary];
- *   ошибки фоновой синхронизации из [MediaRepository.syncErrors].
+ *   ошибки фоновой синхронизации из [MediaRepository.syncErrors]; проценты из [MediaDownloads.progress].
  * - Выход: [state] — состояние экрана; [events] — разовые события (ошибки для снекбара).
  * - Конфигурация: нет.
- * - Зависимости: [repository], [executor].
+ * - Зависимости: [repository], [downloads], [executor].
  */
 class LibraryViewModel(
     private val repository: MediaRepository,
+    private val downloads: MediaDownloads,
     private val executor: LibraryActionExecutor
 ) : ViewModel() {
 
@@ -55,6 +57,7 @@ class LibraryViewModel(
     init {
         observeLibrary()
         observeSyncErrors()
+        observeDownloads()
         // При открытии библиотеки — синхронизация с сервером: подтянуть правки с других устройств.
         onAction(LibraryAction.RefreshRequested)
     }
@@ -72,8 +75,14 @@ class LibraryViewModel(
                 launchCommand("delete-media", "Не удалось удалить запись") { repository.delete(action.id) }
             is LibraryAction.UndoDeleteClicked ->
                 launchCommand("undo-delete", "Не удалось вернуть запись") { repository.save(action.media) }
-            LibraryAction.UndoOfferDismissed,
+            // Удаление стало окончательным: отменять уже нечем, значит и файл держать незачем.
+            is LibraryAction.UndoOfferDismissed ->
+                launchCommand("remove-file", "Не удалось удалить файл") {
+                    downloads.removeFile(action.media.id)
+                }
+            is LibraryAction.DownloadClicked -> downloads.toggle(action.media)
             is LibraryAction.LibraryChanged,
+            is LibraryAction.DownloadProgressChanged,
             is LibraryAction.RefreshFinished -> Unit
         }
     }
@@ -95,6 +104,13 @@ class LibraryViewModel(
     private fun observeSyncErrors() {
         viewModelScope.launch(CoroutineName("observe-sync-errors")) {
             repository.syncErrors.collect { e -> _events.send(LibraryEvent.ShowError(e.toSyncMessage())) }
+        }
+    }
+
+    /** Проценты идущей загрузки. Живут только в памяти очереди, поэтому и подписка своя. */
+    private fun observeDownloads() {
+        viewModelScope.launch(CoroutineName("observe-downloads")) {
+            downloads.progress.collect { onAction(LibraryAction.DownloadProgressChanged(it)) }
         }
     }
 

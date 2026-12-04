@@ -1,7 +1,9 @@
 package com.example.offlineplayer.data
 
 import com.example.offlineplayer.media.DownloadStatus
+import com.example.offlineplayer.media.json
 import com.example.offlineplayer.network.StorageObjectDto
+import com.example.offlineplayer.network.hiveJson
 import com.example.offlineplayer.testing.media
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
@@ -41,6 +43,33 @@ class StorageObjectMapperTest {
 
         assertFalse("downloadStatus" in dto.payload.jsonObject)
         assertEquals(DownloadStatus.Queued, dto.toSavedMediaOrNull()?.downloadStatus)
+    }
+
+    @Test
+    fun `downloaded file name stays on the phone`() {
+        val dto = a.copy(localFileName = "clip.mp4").toStorageObject("phone")
+
+        assertFalse("localFileName" in dto.payload.jsonObject)
+        assertNull(dto.toSavedMediaOrNull()?.localFileName)
+    }
+
+    @Test
+    fun `device fields coming from the server are ignored`() {
+        // На сервере может лежать payload другого устройства, другой версии или другого
+        // приложения с тем же токеном — и в нём могут оказаться наши локальные поля.
+        val foreignPayload = a.copy(downloadStatus = DownloadStatus.Completed, localFileName = "a.mp4").json
+        val dto = StorageObjectDto(
+            id = a.id.toString(),
+            payload = hiveJson.parseToJsonElement(foreignPayload.toString()),
+            createdAt = a.downloadedAt.epochSecond,
+            changedAt = a.changedAt.epochSecond,
+            lastUpdatedBy = "tablet"
+        )
+
+        val parsed = dto.toSavedMediaOrNull()
+
+        assertEquals(DownloadStatus.Queued, parsed?.downloadStatus)
+        assertNull(parsed?.localFileName)
     }
 
     @Test

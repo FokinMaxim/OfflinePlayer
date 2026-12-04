@@ -1,5 +1,8 @@
 package com.example.offlineplayer.data
 
+import com.example.offlineplayer.media.DownloadStatus
+import com.example.offlineplayer.media.KEY_DOWNLOAD_STATUS
+import com.example.offlineplayer.media.KEY_LOCAL_FILE_NAME
 import com.example.offlineplayer.media.SavedMedia
 import com.example.offlineplayer.media.json
 import com.example.offlineplayer.media.parse
@@ -16,12 +19,12 @@ import org.json.JSONObject
  * будут читать то, что записано сейчас.
  */
 
-/** Поле только этого телефона: файл скачан здесь, на другом устройстве его нет. */
-private const val DEVICE_LOCAL_FIELD = "downloadStatus"
+/** Поля только этого телефона: файл скачан здесь, на другом устройстве его нет. */
+private val DEVICE_LOCAL_FIELDS = listOf(KEY_DOWNLOAD_STATUS, KEY_LOCAL_FILE_NAME)
 
 /** Запись → объект сервера. Время сервер хранит в секундах. */
 fun SavedMedia.toStorageObject(deviceId: String): StorageObjectDto {
-    val payload = json.apply { remove(DEVICE_LOCAL_FIELD) }
+    val payload = json.apply { DEVICE_LOCAL_FIELDS.forEach { field -> remove(field) } }
     return StorageObjectDto(
         id = id.toString(),
         payload = hiveJson.parseToJsonElement(payload.toString()),
@@ -39,5 +42,10 @@ fun StorageObjectDto.toSavedMediaOrNull(): SavedMedia? {
     val obj = payload as? JsonObject ?: return null
     val media = runCatching { SavedMedia.parse(JSONObject(obj.toString())) }.getOrNull() ?: return null
     // id объекта и id внутри payload обязаны совпадать, иначе запись раздвоится.
-    return media.takeIf { it.id.toString() == id }
+    return media
+        .takeIf { it.id.toString() == id }
+        // Зеркало к удалению полей при отправке: раз мы их не шлём, то и принимать не должны.
+        // На сервере может лежать что угодно — запись другого устройства, другой версии или
+        // вовсе другого приложения с тем же токеном. Про файлы на этом телефоне знает только он.
+        ?.copy(downloadStatus = DownloadStatus.Queued, localFileName = null)
 }

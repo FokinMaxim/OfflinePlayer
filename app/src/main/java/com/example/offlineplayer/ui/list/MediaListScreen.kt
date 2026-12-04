@@ -72,7 +72,7 @@ fun MediaListScreen(
                 if (result == SnackbarResult.ActionPerformed) {
                     LibraryAction.UndoDeleteClicked(deleted)
                 } else {
-                    LibraryAction.UndoOfferDismissed
+                    LibraryAction.UndoOfferDismissed(deleted)
                 }
             )
         }
@@ -124,8 +124,10 @@ fun MediaListScreen(
                     items(state.items, key = { it.id.toString() }) { media ->
                         SwipeableMediaListItem(
                             media = media,
+                            progress = state.progressById[media.id],
                             onEdit = { onEdit(media) },
                             onDelete = { onAction(LibraryAction.DeleteClicked(media.id)) },
+                            onDownloadClick = { onAction(LibraryAction.DownloadClicked(media)) },
                             modifier = Modifier.animateItem()
                         )
                     }

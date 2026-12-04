@@ -46,6 +46,7 @@ import androidx.compose.ui.tooling.preview.PreviewScreenSizes
 import androidx.compose.ui.unit.dp
 import com.example.offlineplayer.media.MediaType
 import com.example.offlineplayer.media.SavedMedia
+import com.example.offlineplayer.media.isAudioByNature
 import com.example.offlineplayer.media.toMediaUriOrNull
 import com.example.offlineplayer.ui.theme.OfflinePlayerTheme
 import java.net.URI
@@ -74,7 +75,9 @@ private fun formatEpochMillis(epochMillis: Long): String =
 fun MediaEditScreen(
     initial: SavedMedia?,
     isSaving: Boolean,
+    urlCheck: UrlCheck,
     onSave: (SavedMedia) -> Unit,
+    onUrlChanged: (String) -> Unit,
     onPickColor: (current: Color) -> Unit,
     pickedColor: Color?,
     onPickedColorConsumed: () -> Unit,
@@ -96,7 +99,17 @@ fun MediaEditScreen(
         }
     }
 
-    val parsedUrl = url.toMediaUriOrNull()
+    // Название ролика — подсказка, а не замена введённому: занятое поле не трогаем. Подставляем
+    // один раз на ссылку, иначе после поворота оно вернулось бы в поле, очищенное пользователем.
+    var titleSuggested by rememberSaveable { mutableStateOf(false) }
+    LaunchedEffect(urlCheck) {
+        if (urlCheck is UrlCheck.Found && !titleSuggested) {
+            titleSuggested = true
+            if (title.isBlank()) title = urlCheck.title
+        }
+    }
+
+    val parsedUrl = remember(url) { url.toMediaUriOrNull() }
     val canSave = parsedUrl != null && title.isNotBlank()
 
     Column(
@@ -118,7 +131,16 @@ fun MediaEditScreen(
             verticalArrangement = Arrangement.spacedBy(16.dp)
         ) {
             GrowingTitleField(value = title, onValueChange = { title = it })
-            UrlField(value = url, isError = parsedUrl == null, onValueChange = { url = it })
+            UrlField(
+                value = url,
+                isError = parsedUrl == null,
+                check = urlCheck,
+                onValueChange = {
+                    url = it
+                    titleSuggested = false        // другая ссылка — можно подсказать снова
+                    onUrlChanged(it)
+                }
+            )
             WatchByDateField(
                 watchByEpochMillis = watchByEpochMillis,
                 onDateSelected = { watchByEpochMillis = it }
@@ -140,6 +162,8 @@ fun MediaEditScreen(
                         title = title,
                         url = validUrl,
                         type = type,
+                        // Сменили тип — меняется и то, что качать: `copy` сам об этом не знает.
+                        isOnlyAudio = type.isAudioByNature,
                         isWatched = isWatched,
                         tagColor = tagColor,
                         watchByEpochMillis = watchByEpochMillis
@@ -173,16 +197,34 @@ private fun GrowingTitleField(value: String, onValueChange: (String) -> Unit) {
 }
 
 @Composable
-private fun UrlField(value: String, isError: Boolean, onValueChange: (String) -> Unit) {
+private fun UrlField(
+    value: String,
+    isError: Boolean,
+    check: UrlCheck,
+    onValueChange: (String) -> Unit
+) {
     OutlinedTextField(
         value = value,
         onValueChange = onValueChange,
         label = { Text("Ссылка") },
+        // Красным поле становится только от синтаксиса: ненайденный ролик — это не опечатка,
+        // и сохранить такую карточку можно (вдруг сеть подведёт, а не ссылка).
         isError = isError,
-        supportingText = { if (isError) Text("Нужна ссылка вида https://…") },
+        supportingText = {
+            val hint = if (isError) "Нужна ссылка вида https://…" else check.hint()
+            if (hint != null) Text(hint)
+        },
         singleLine = true,
         modifier = Modifier.fillMaxWidth()
     )
+}
+
+/** Что сказать про ссылку под полем; null — пока сказать нечего. */
+private fun UrlCheck.hint(): String? = when (this) {
+    UrlCheck.Idle -> null
+    UrlCheck.Checking -> "Проверяем ссылку…"
+    is UrlCheck.Found -> "Найдено: $title"
+    is UrlCheck.NotFound -> message
 }
 
 @Composable
@@ -317,7 +359,9 @@ private fun MediaEditScreenPreview() {
         MediaEditScreen(
             initial = SavedMedia(url = URI.create("https://youtu.be/abc"), title = "Preview title"),
             isSaving = false,
+            urlCheck = UrlCheck.Found(title = "Найденный ролик", durationSeconds = 60),
             onSave = {},
+            onUrlChanged = {},
             onPickColor = {},
             pickedColor = null,
             onPickedColorConsumed = {}
@@ -332,7 +376,9 @@ private fun MediaEditScreenNewPreview() {
         MediaEditScreen(
             initial = null,
             isSaving = false,
+            urlCheck = UrlCheck.Checking,
             onSave = {},
+            onUrlChanged = {},
             onPickColor = {},
             pickedColor = null,
             onPickedColorConsumed = {}
@@ -352,7 +398,9 @@ private fun MediaEditScreenAdaptivePreview() {
                 isWatched = true
             ),
             isSaving = false,
+            urlCheck = UrlCheck.NotFound("Ролик по этой ссылке не найден"),
             onSave = {},
+            onUrlChanged = {},
             onPickColor = {},
             pickedColor = null,
             onPickedColorConsumed = {}

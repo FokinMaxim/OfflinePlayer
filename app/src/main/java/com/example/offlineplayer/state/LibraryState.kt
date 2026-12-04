@@ -1,6 +1,7 @@
 package com.example.offlineplayer.state
 
 import com.example.offlineplayer.media.SavedMedia
+import java.util.UUID
 
 /**
  * Состояние экрана «Библиотека»: единственный источник правды о том, что сейчас на экране.
@@ -22,6 +23,11 @@ data class LibraryState(
     val isRefreshing: Boolean = false,
     /** Последняя удалённая запись; пока она не null, пользователю предлагается «Отменить». */
     val lastDeleted: SavedMedia? = null,
+    /**
+     * Проценты идущих загрузок по id записи. Состояние экрана, а не медиатеки: на диск их
+     * не пишут, после перезапуска их нет, а строка без процентов показывает просто статус.
+     */
+    val progressById: Map<UUID, Int> = emptyMap(),
     /** Номер последнего запрошенного обновления; завершения с меньшим номером устарели. */
     val refreshRequestId: Int = 0
 )

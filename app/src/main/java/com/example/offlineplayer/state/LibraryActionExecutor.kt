@@ -36,12 +36,18 @@ class LibraryActionExecutor {
             lastDeleted = null
         )
 
-        LibraryAction.UndoOfferDismissed -> state.copy(lastDeleted = null)
+        is LibraryAction.UndoOfferDismissed -> state.copy(lastDeleted = null)
+
+        // Состояние не меняется: нажатие — это команда очереди загрузок, а новый статус
+        // придёт обратно обычным LibraryChanged, когда репозиторий его запишет.
+        is LibraryAction.DownloadClicked -> state
 
         is LibraryAction.LibraryChanged -> state.copy(
             items = action.items.sortedByDescending { it.downloadedAt },
             isLoading = false
         )
+
+        is LibraryAction.DownloadProgressChanged -> state.copy(progressById = action.progressById)
 
         // Завершение устаревшего обновления не гасит индикатор: более новое ещё идёт.
         is LibraryAction.RefreshFinished ->

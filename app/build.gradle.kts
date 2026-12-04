@@ -29,6 +29,21 @@ android {
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
 
         buildConfigField("String", "HIVE_TOKEN", "\"${localProperties.getProperty("hive.token", "")}\"")
+
+        ndk {
+            // Внутри youtubedl-android лежат Python и ffmpeg — нативный код под каждую архитектуру,
+            // и каждая заметно утяжеляет APK. Держим только две: реальный телефон (arm64-v8a)
+            // и эмулятор (x86_64).
+            abiFilters += listOf("arm64-v8a", "x86_64")
+        }
+    }
+
+    packaging {
+        jniLibs {
+            // yt-dlp запускается как отдельный процесс, поэтому нативные библиотеки должны лежать
+            // на диске распакованными, а не внутри APK.
+            useLegacyPackaging = true
+        }
     }
 
     buildTypes {
@@ -71,6 +86,8 @@ dependencies {
     implementation(libs.retrofit.converter.kotlinx.serialization)
     implementation(libs.okhttp)
     implementation(libs.okhttp.logging.interceptor)
+    implementation(libs.youtubedl.android)
+    implementation(libs.youtubedl.ffmpeg)
 
     implementation(libs.slf4j.api)
     implementation(libs.logback.android)

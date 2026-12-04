@@ -1,5 +1,6 @@
 package com.example.offlineplayer.data
 
+import com.example.offlineplayer.media.DownloadStatus
 import com.example.offlineplayer.media.MediaCache
 import com.example.offlineplayer.media.SavedMedia
 import com.example.offlineplayer.network.MediaApi
@@ -103,6 +104,19 @@ class DefaultMediaRepository(
         return maxOf(now, Instant.ofEpochSecond(previousSecond + 1))
     }
 
+    override suspend fun updateDownload(id: UUID, status: DownloadStatus, localFileName: String?) {
+        writeMutex.withLock {
+            ensureLoaded()
+            val list = library.value.orEmpty()
+            val media = list.firstOrNull { it.id == id } ?: return@withLock
+            val updated = media.copy(downloadStatus = status, localFileName = localFileName)
+            cache.put(updated)
+            library.value = list.filterNot { it.id == id } + updated
+            // localVersion не трогаем: ответ сервера эти поля не перетирает (applyServerList
+            // подставляет местные), и отбрасывать из-за смены статуса целую синхронизацию незачем.
+        }
+    }
+
     override suspend fun delete(id: UUID) {
         changeLocally { list ->
             cache.delete(id)
@@ -172,9 +186,12 @@ class DefaultMediaRepository(
                 return
             }
             val localById = library.value.orEmpty().associateBy { it.id }
-            // Статус загрузки — свойство этого телефона, на сервер он не уходит; сохраняем свой.
+            // Статус загрузки и скачанный файл — свойства этого телефона: на сервер они не уходят,
+            // и ответ сервера их не знает. Сохраняем свои, иначе синхронизация «забудет» файл.
             val merged = remote.map { media ->
-                localById[media.id]?.let { media.copy(downloadStatus = it.downloadStatus) } ?: media
+                localById[media.id]?.let {
+                    media.copy(downloadStatus = it.downloadStatus, localFileName = it.localFileName)
+                } ?: media
             }
             cache.saveAll(merged)
             library.value = merged

@@ -7,6 +7,14 @@ import org.json.JSONObject
 import java.time.Instant
 import java.util.UUID
 
+/*
+ * Ключи полей, которые описывают только этот телефон. Вынесены в константы, потому что их
+ * знает ещё и StorageObjectMapper: он вырезает их из того, что уходит на сервер. Переименование
+ * ключа в одном месте без другого тихо сломало бы сетевой контракт.
+ */
+const val KEY_DOWNLOAD_STATUS = "downloadStatus"
+const val KEY_LOCAL_FILE_NAME = "localFileName"
+
 /**
  * Сериализация [SavedMedia] в JSON.
  * Значения, совпадающие с дефолтом, не пишутся — симметрично тому,
@@ -31,12 +39,13 @@ val SavedMedia.json: JSONObject
             put("isOnlyAudio", isOnlyAudio)
         }
         if (downloadStatus != DownloadStatus.Queued) {
-            put("downloadStatus", downloadStatus.name)
+            put(KEY_DOWNLOAD_STATUS, downloadStatus.name)
         }
         if (tagColor != Color.White) {
             put("tagColor", tagColor.toArgb())
         }
         position.durationSeconds?.let { put("durationSeconds", it) }
+        localFileName?.let { put(KEY_LOCAL_FILE_NAME, it) }
         sourceTitle?.let { put("sourceTitle", it) }
         watchByEpochMillis?.let { put("watchByEpochMillis", it) }
     }
@@ -82,11 +91,14 @@ fun SavedMedia.Companion.parse(json: JSONObject): SavedMedia? = runCatching { //
         }
     )
 
-    val downloadStatus = json.optString("downloadStatus", "")
-        .takeIf { it.isNotBlank() }
+    val downloadStatus = json.stringOrNull(KEY_DOWNLOAD_STATUS)
+        ?.takeIf { it.isNotBlank() }
         ?.let { name -> runCatching { DownloadStatus.valueOf(name) }.getOrNull() }
         ?: DownloadStatus.Queued
 
+    // Здесь ждём имя файла, а не путь: всё, что уводит в соседние каталоги, отбрасываем.
+    // Испорченный кэш или чужая запись не должны подсунуть "../../databases/app.db".
+    val localFileName = json.stringOrNull(KEY_LOCAL_FILE_NAME)?.takeIf { it.isFileName() }
     val sourceTitle = if (json.has("sourceTitle")) json.optString("sourceTitle") else null
     val isFavorite = json.optBoolean("isFavorite", false)
     val isWatched = json.optBoolean("isWatched", false)
@@ -113,6 +125,7 @@ fun SavedMedia.Companion.parse(json: JSONObject): SavedMedia? = runCatching { //
         downloadedAt = downloadedAt,
         changedAt = changedAt,
         downloadStatus = downloadStatus,
+        localFileName = localFileName,
         sourceTitle = sourceTitle,
         isFavorite = isFavorite,
         isWatched = isWatched,
@@ -124,6 +137,17 @@ fun SavedMedia.Companion.parse(json: JSONObject): SavedMedia? = runCatching { //
 // UUID.fromString принимает и "1-1-1-1-1", поэтому результат сверяется с канонической записью.
 private fun String.toUuidOrNull(): UUID? =
     runCatching { UUID.fromString(this) }.getOrNull()?.takeIf { it.toString() == lowercase() }
+
+/**
+ * Строка под ключом или null. Отдельная функция, потому что `optString` на Android
+ * превращает JSON-значение null в строку "null", а нам нужен именно отсутствующий ключ.
+ */
+private fun JSONObject.stringOrNull(key: String): String? =
+    if (has(key) && !isNull(key)) optString(key) else null
+
+/** Имя файла, а не путь: без разделителей каталогов и без перехода на уровень выше. */
+private fun String.isFileName(): Boolean =
+    isNotBlank() && '/' !in this && '\\' !in this && this != "." && this != ".."
 
 fun List<SavedMedia>.toJsonArray(): JSONArray = JSONArray().apply {
     this@toJsonArray.forEach { put(it.json) }

@@ -42,6 +42,7 @@ class SavedMediaJsonTest {
             downloadedAt = Instant.ofEpochMilli(1_700_000_000_123),
             changedAt = Instant.ofEpochMilli(1_700_000_500_456),
             downloadStatus = DownloadStatus.Completed,
+            localFileName = "11111111-1111-1111-1111-111111111111.m4a",
             sourceTitle = "Some Channel",
             isFavorite = true,
             isWatched = true,
@@ -58,6 +59,7 @@ class SavedMediaJsonTest {
         assertFalse(json.has("isOnlyAudio"))
         assertFalse(json.has("changedAtEpochMillis"))
         assertFalse(json.has("downloadStatus"))
+        assertFalse(json.has("localFileName"))
         assertFalse(json.has("durationSeconds"))
         assertFalse(json.has("sourceTitle"))
         assertFalse(json.has("tagColor"))
@@ -74,6 +76,7 @@ class SavedMediaJsonTest {
             position = Position(progressSeconds = 42, durationSeconds = 210),
             downloadedAt = Instant.ofEpochMilli(1_700_000_000_123),
             downloadStatus = DownloadStatus.Failed,
+            localFileName = "clip.mp4",
             tagColor = Color(0xFFDC322F),
             watchByEpochMillis = 1_700_000_000_000
         )
@@ -84,6 +87,7 @@ class SavedMediaJsonTest {
         assertEquals(210, json.getInt("durationSeconds"))
         assertEquals(true, json.getBoolean("isOnlyAudio"))
         assertEquals("Failed", json.getString("downloadStatus"))
+        assertEquals("clip.mp4", json.getString("localFileName"))
         assertEquals(Color(0xFFDC322F).toArgb(), json.getInt("tagColor"))
         assertEquals(1_700_000_000_000, json.getLong("watchByEpochMillis"))
     }
@@ -102,6 +106,17 @@ class SavedMediaJsonTest {
             put("durationSeconds", -10)
         }
         assertEquals(Position(progressSeconds = 0, durationSeconds = 0), SavedMedia.parse(json)?.position)
+    }
+
+    @Test
+    fun `local file name that looks like a path is dropped`() {
+        val traversal = validJson().apply { put("localFileName", "../../databases/app.db") }
+        val subdirectory = validJson().apply { put("localFileName", "clips/a.mp4") }
+        val blank = validJson().apply { put("localFileName", "  ") }
+
+        assertNull(SavedMedia.parse(traversal)?.localFileName)
+        assertNull(SavedMedia.parse(subdirectory)?.localFileName)
+        assertNull(SavedMedia.parse(blank)?.localFileName)
     }
 
     @Test

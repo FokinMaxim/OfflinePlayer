@@ -1,6 +1,9 @@
 package com.example.offlineplayer.di
 
 import android.content.Context
+import android.content.Intent
+import android.os.Environment
+import androidx.core.content.ContextCompat
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.createSavedStateHandle
 import androidx.lifecycle.viewmodel.initializer
@@ -11,6 +14,12 @@ import com.example.offlineplayer.data.DefaultMediaRepository
 import com.example.offlineplayer.data.DeviceIdStore
 import com.example.offlineplayer.data.MediaRepository
 import com.example.offlineplayer.data.PendingDeletions
+import com.example.offlineplayer.download.DownloadConfig
+import com.example.offlineplayer.download.DownloadFiles
+import com.example.offlineplayer.download.DownloadService
+import com.example.offlineplayer.download.MediaDownloads
+import com.example.offlineplayer.download.VideoDownloader
+import com.example.offlineplayer.download.YoutubeDlClient
 import com.example.offlineplayer.media.MediaCache
 import com.example.offlineplayer.media.MediaStorage
 import com.example.offlineplayer.navigation.EditRoute
@@ -25,6 +34,7 @@ import com.example.offlineplayer.ui.list.LibraryViewModel
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import org.slf4j.LoggerFactory
 import java.io.File
 import java.time.Instant
 
@@ -32,7 +42,8 @@ import java.time.Instant
 class LibraryConfig(
     val fileName: String,
     val deviceIdFileName: String,
-    val pendingDeletionsFileName: String
+    val pendingDeletionsFileName: String,
+    val downloadsDirectoryName: String
 )
 
 /**
@@ -56,10 +67,21 @@ class LibraryConfig(
  */
 class AppGraph(private val context: Context) {
 
+    private val log = LoggerFactory.getLogger(AppGraph::class.java)
+
     private val libraryConfig = LibraryConfig(
         fileName = "saved_media.json",
         deviceIdFileName = "device_id",
-        pendingDeletionsFileName = "pending_deletions"
+        pendingDeletionsFileName = "pending_deletions",
+        downloadsDirectoryName = "downloads"
+    )
+
+    private val downloadConfig = DownloadConfig(
+        // Картинка до 1080p отдельной дорожкой плюс лучший звук: их склеит FFmpeg.
+        // Запасной вариант `b[height<=1080]` — уже склеенный файл, если дорожек не нашлось.
+        videoFormat = "bv*[height<=1080]+ba/b[height<=1080]",
+        // m4a играется на Android без лишних преобразований; иначе — лучший доступный звук.
+        audioFormat = "ba[ext=m4a]/ba"
     )
 
     private val serverConfig = ServerConfig(
@@ -96,14 +118,66 @@ class AppGraph(private val context: Context) {
         )
     }
 
+    // Каталог приложения на внешнем хранилище: ролики большие, разрешений он не требует
+    // и удаляется вместе с приложением. Внешнего может не быть — тогда падаем на внутренний.
+    private val downloadFiles: DownloadFiles by lazy {
+        DownloadFiles(
+            directory = context.getExternalFilesDir(Environment.DIRECTORY_MOVIES)
+                ?: File(context.filesDir, libraryConfig.downloadsDirectoryName),
+            io = Dispatchers.IO
+        )
+    }
+
+    private val downloader: VideoDownloader by lazy {
+        YoutubeDlClient(
+            context = context,
+            files = downloadFiles,
+            config = downloadConfig,
+            io = Dispatchers.IO
+        )
+    }
+
+    /**
+     * Очередь загрузок одна на приложение: её рабочий цикл живёт в [appScope] и переживает
+     * закрытие экрана. Публичная, потому что к ней обращается и foreground service.
+     */
+    val downloads: MediaDownloads by lazy {
+        MediaDownloads(
+            repository = repository,
+            downloader = downloader,
+            files = downloadFiles,
+            scope = appScope,
+            onWork = { startDownloadService() }
+        )
+    }
+
+    /**
+     * Запуск сервиса из фона Android запрещает. Очередь наполняется только нажатием в списке
+     * или сохранением карточки, то есть при открытом приложении, но перехват всё равно нужен:
+     * отказ системы не должен ронять приложение, загрузка и без сервиса доработает на экране.
+     * Отказ прилетает разными классами (IllegalState, Security), поэтому ловим общий предок.
+     */
+    private fun startDownloadService() {
+        try {
+            ContextCompat.startForegroundService(context, Intent(context, DownloadService::class.java))
+        } catch (e: RuntimeException) {
+            log.warn("the system did not allow starting the download service", e)
+        }
+    }
+
     /** Создаёт ViewModel обоих экранов. ViewModel ничего не ищут сами — всё получают здесь. */
     val viewModelFactory: ViewModelProvider.Factory by lazy {
         viewModelFactory {
-            initializer { LibraryViewModel(repository, LibraryActionExecutor()) }
+            initializer { LibraryViewModel(repository, downloads, LibraryActionExecutor()) }
             initializer {
                 // Аргументы маршрута лежат в SavedStateHandle записи back stack.
                 val route = createSavedStateHandle().toRoute<EditRoute>()
-                MediaEditViewModel(mediaId = route.mediaUuid, repository = repository)
+                MediaEditViewModel(
+                    mediaId = route.mediaUuid,
+                    repository = repository,
+                    downloader = downloader,
+                    downloads = downloads
+                )
             }
         }
     }

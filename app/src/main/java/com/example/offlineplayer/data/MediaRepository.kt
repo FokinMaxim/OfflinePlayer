@@ -1,5 +1,6 @@
 package com.example.offlineplayer.data
 
+import com.example.offlineplayer.media.DownloadStatus
 import com.example.offlineplayer.media.SavedMedia
 import kotlinx.coroutines.flow.Flow
 import java.io.IOException
@@ -35,6 +36,16 @@ interface MediaRepository {
      */
     @Throws(IOException::class)
     suspend fun save(media: SavedMedia)
+
+    /**
+     * Записать то, что знает только этот телефон: статус загрузки и имя скачанного файла.
+     *
+     * В отличие от [save] не меняет время правки и ничего не отправляет на сервер: этих полей
+     * нет в сетевом контракте, а загрузка меняет статус по несколько раз и дёргала бы
+     * синхронизацию впустую. Записи с таким id нет — вызов ничего не делает.
+     */
+    @Throws(IOException::class)
+    suspend fun updateDownload(id: UUID, status: DownloadStatus, localFileName: String?)
 
     /** Удалить запись по id. Как и [save]: сначала телефон, сервер — следом. */
     @Throws(IOException::class)

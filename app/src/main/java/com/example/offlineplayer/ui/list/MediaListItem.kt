@@ -46,8 +46,10 @@ private val ItemShape = RoundedCornerShape(12.dp)
 @Composable
 fun SwipeableMediaListItem(
     media: SavedMedia,
+    progress: Int?,
     onEdit: () -> Unit,
     onDelete: () -> Unit,
+    onDownloadClick: () -> Unit,
     modifier: Modifier = Modifier
 ) {
     val currentOnDelete by rememberUpdatedState(onDelete)
@@ -75,7 +77,13 @@ fun SwipeableMediaListItem(
             }
         }
     ) {
-        MediaListItem(media = media, onEdit = onEdit, onDelete = onDelete)
+        MediaListItem(
+            media = media,
+            progress = progress,
+            onEdit = onEdit,
+            onDelete = onDelete,
+            onDownloadClick = onDownloadClick
+        )
     }
 }
 
@@ -83,8 +91,10 @@ fun SwipeableMediaListItem(
 @Composable
 fun MediaListItem(
     media: SavedMedia,
+    progress: Int?,
     onEdit: () -> Unit,
     onDelete: () -> Unit,
+    onDownloadClick: () -> Unit,
     modifier: Modifier = Modifier
 ) {
     // Просмотренное приглушаем без прозрачности, чтобы под карточкой не просвечивал фон свайпа.
@@ -112,11 +122,12 @@ fun MediaListItem(
                     media.sourceTitle?.let { source ->
                         Text(text = source, style = MaterialTheme.typography.bodyMedium)
                     }
+                    // Статуса загрузки здесь нет: его показывает кнопка ниже, и дважды об одном
+                    // писать незачем.
                     Text(
                         text = listOf(
                             media.type.label(),
-                            formatDuration(media.position.durationSeconds),
-                            media.downloadStatus.label()
+                            formatDuration(media.position.durationSeconds)
                         ).joinToString(" · "),
                         style = MaterialTheme.typography.bodySmall
                     )
@@ -124,8 +135,15 @@ fun MediaListItem(
             }
             Row(
                 modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.End
+                horizontalArrangement = Arrangement.End,
+                verticalAlignment = Alignment.CenterVertically
             ) {
+                DownloadStatusButton(
+                    status = media.downloadStatus,
+                    percent = progress,
+                    contentColor = content,
+                    onClick = onDownloadClick
+                )
                 val buttonColors = ButtonDefaults.textButtonColors(contentColor = content)
                 TextButton(onClick = onEdit, colors = buttonColors) { Text("Изменить") }
                 TextButton(onClick = onDelete, colors = buttonColors) { Text("Удалить") }
@@ -156,14 +174,20 @@ fun MediaPreview(type: MediaType, modifier: Modifier = Modifier) {
     }
 }
 
-private fun sample(title: String, tag: Color, watched: Boolean = false, source: String? = "Канал") = SavedMedia(
+private fun sample(
+    title: String,
+    tag: Color,
+    watched: Boolean = false,
+    source: String? = "Канал",
+    status: DownloadStatus = DownloadStatus.Completed
+) = SavedMedia(
     url = URI.create("https://youtu.be/abc"),
     title = title,
     tagColor = tag,
     isWatched = watched,
     sourceTitle = source,
     position = Position(durationSeconds = 3725),
-    downloadStatus = DownloadStatus.Completed
+    downloadStatus = status
 )
 
 @Preview(showBackground = true)
@@ -171,13 +195,23 @@ private fun sample(title: String, tag: Color, watched: Boolean = false, source: 
 private fun MediaListItemPreview() {
     OfflinePlayerTheme {
         Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-            MediaListItem(sample("Короткое", Color.White), onEdit = {}, onDelete = {})
+            MediaListItem(sample("Короткое", Color.White), progress = null, onEdit = {}, onDelete = {}, onDownloadClick = {})
             MediaListItem(
-                sample("Очень длинное название, которое занимает несколько строк и заставляет карточку расти по содержимому", Color(0xFFCFE6B8)),
-                onEdit = {}, onDelete = {}
+                sample(
+                    "Очень длинное название, которое занимает несколько строк и заставляет карточку расти по содержимому",
+                    Color(0xFFCFE6B8),
+                    status = DownloadStatus.Downloading
+                ),
+                progress = 42, onEdit = {}, onDelete = {}, onDownloadClick = {}
             )
-            MediaListItem(sample("Тёмная метка", Color(0xFF073642), source = null), onEdit = {}, onDelete = {})
-            MediaListItem(sample("Просмотрено", Color(0xFFB9D7EF), watched = true), onEdit = {}, onDelete = {})
+            MediaListItem(
+                sample("Тёмная метка", Color(0xFF073642), source = null, status = DownloadStatus.Failed),
+                progress = null, onEdit = {}, onDelete = {}, onDownloadClick = {}
+            )
+            MediaListItem(
+                sample("Просмотрено", Color(0xFFB9D7EF), watched = true, status = DownloadStatus.Queued),
+                progress = null, onEdit = {}, onDelete = {}, onDownloadClick = {}
+            )
         }
     }
 }

@@ -2,7 +2,6 @@ package com.example.offlineplayer.ui.list
 
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.luminance
-import com.example.offlineplayer.media.DownloadStatus
 import com.example.offlineplayer.media.MediaType
 import java.util.Locale
 
@@ -23,13 +22,6 @@ fun MediaType.label(): String = when (this) {
     MediaType.Video -> "Видео"
     MediaType.Podcast -> "Подкаст"
     MediaType.Music -> "Музыка"
-}
-
-fun DownloadStatus.label(): String = when (this) {
-    DownloadStatus.Queued -> "В очереди"
-    DownloadStatus.Downloading -> "Скачивается"
-    DownloadStatus.Completed -> "Скачано"
-    DownloadStatus.Failed -> "Ошибка"
 }
 
 /** Чёрный или белый — смотря что читается на фоне пользовательского цвета метки. */

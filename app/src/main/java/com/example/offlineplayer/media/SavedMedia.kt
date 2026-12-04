@@ -12,7 +12,7 @@ import java.util.UUID
  *  - обязательные без дефолта: [url], [title];
  *  - обязательные с разумным дефолтом: [type], [id], [isOnlyAudio], [position],
  *    [downloadedAt], [changedAt], [downloadStatus], [isFavorite], [isWatched], [tagColor];
- *  - по-настоящему необязательные (nullable): [sourceTitle], [watchByEpochMillis].
+ *  - по-настоящему необязательные (nullable): [sourceTitle], [watchByEpochMillis], [localFileName].
  *
  * Валидность [url], [downloadedAt] и [position] обеспечивается их типами и разбором JSON,
  * поэтому в самом классе перепроверять их не нужно.
@@ -24,7 +24,7 @@ data class SavedMedia(
     val id: UUID = UUID.randomUUID(),
     // Для Video по умолчанию считаем, что скачано видео целиком;
     // Podcast/Music — по своей природе аудио.
-    val isOnlyAudio: Boolean = type != MediaType.Video,
+    val isOnlyAudio: Boolean = type.isAudioByNature,
     // Место, на котором закончился последний просмотр/прослушивание, и длительность.
     val position: Position = Position(),
     // Миллисекундная точность: в JSON время хранится в миллисекундах, иначе round-trip не равен оригиналу.
@@ -33,6 +33,9 @@ data class SavedMedia(
     // при синхронизации; ставит его репозиторий при каждом сохранении.
     val changedAt: Instant = downloadedAt,
     val downloadStatus: DownloadStatus = DownloadStatus.Queued,
+    // Имя скачанного файла в каталоге загрузок, а не полный путь: каталог даёт система,
+    // и на другом устройстве он другой. null — файла на этом телефоне ещё нет.
+    val localFileName: String? = null,
     val sourceTitle: String? = null,
     val isFavorite: Boolean = false,
     // "Дело сделано" для медиатеки: пользователь вручную отмечает, что досмотрел/дослушал.

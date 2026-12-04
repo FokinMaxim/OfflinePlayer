@@ -156,8 +156,8 @@ class DefaultMediaRepositoryTest {
     }
 
     @Test
-    fun `refresh trusts the server but keeps the local download status`() = runTest {
-        val local = media("a").copy(downloadStatus = DownloadStatus.Completed)
+    fun `refresh trusts the server but keeps the local download status and file`() = runTest {
+        val local = media("a").copy(downloadStatus = DownloadStatus.Completed, localFileName = "a.mp4")
         val setup = Setup(this, initial = listOf(local))
         val newerOnServer = local.copy(title = "a-from-tablet", changedAt = Instant.ofEpochSecond(1_800_000_000))
         val onlyOnServer = media("from-tablet")
@@ -168,6 +168,7 @@ class DefaultMediaRepositoryTest {
         val byTitle = setup.repository.current().associateBy { it.title }
         assertEquals(setOf("a-from-tablet", "from-tablet"), byTitle.keys)
         assertEquals(DownloadStatus.Completed, byTitle.getValue("a-from-tablet").downloadStatus)
+        assertEquals("a.mp4", byTitle.getValue("a-from-tablet").localFileName)
         assertEquals(byTitle.keys, setup.onDisk().map { it.title }.toSet())
     }
 

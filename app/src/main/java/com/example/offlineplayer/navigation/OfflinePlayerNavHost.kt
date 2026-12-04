@@ -82,6 +82,7 @@ fun OfflinePlayerNavHost(viewModelFactory: ViewModelProvider.Factory, modifier: 
                 state = state,
                 events = viewModel.events,
                 onSave = viewModel::save,
+                onUrlChanged = viewModel::onUrlChanged,
                 onClose = { navController.popBackStackFrom<EditRoute>() },
                 onPickColor = { current ->
                     navController.navigate(ColorPickerRoute(color = current.toArgb())) {
