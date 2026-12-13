@@ -140,6 +140,18 @@ class FakeMediaRepository(initial: List<SavedMedia> = emptyList()) : MediaReposi
         }
     }
 
+    override suspend fun checkpoint(id: UUID, fileName: String, seconds: Int, duration: Int?) {
+        items.update { list ->
+            list.map { media ->
+                if (media.id == id && media.localFileName == fileName) {
+                    media.copy(position = media.position.copy(
+                        progressSeconds = seconds, durationSeconds = duration ?: media.position.durationSeconds
+                    ))
+                } else media
+            }
+        }
+    }
+
     override suspend fun delete(id: UUID) {
         items.update { list -> list.filterNot { it.id == id } }
     }

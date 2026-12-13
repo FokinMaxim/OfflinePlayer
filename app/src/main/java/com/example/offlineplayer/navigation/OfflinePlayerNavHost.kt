@@ -22,6 +22,9 @@ import androidx.navigation.compose.NavHost
 import androidx.navigation.compose.composable
 import androidx.navigation.compose.rememberNavController
 import androidx.navigation.toRoute
+import com.example.offlineplayer.playback.PlaybackLibrary
+import com.example.offlineplayer.playback.PlaybackScreen
+import java.util.UUID
 import com.example.offlineplayer.ui.edit.ColorPickerScreen
 import com.example.offlineplayer.ui.edit.MediaEditDestination
 import com.example.offlineplayer.ui.edit.MediaEditViewModel
@@ -42,10 +45,20 @@ private const val PICKER_EXIT_MS = 300
  * - Зависимости: `NavController` (создаётся здесь же), [ViewModelProvider.Factory].
  */
 @Composable
-fun OfflinePlayerNavHost(viewModelFactory: ViewModelProvider.Factory, modifier: Modifier = Modifier) {
+fun OfflinePlayerNavHost(
+    viewModelFactory: ViewModelProvider.Factory,
+    playback: PlaybackLibrary,
+    modifier: Modifier = Modifier
+) {
     val navController = rememberNavController()
 
     NavHost(navController = navController, startDestination = LibraryRoute, modifier = modifier) {
+        composable<PlaybackRoute> { entry ->
+            val route = entry.toRoute<PlaybackRoute>()
+            PlaybackScreen(UUID.fromString(route.mediaId), playback) {
+                navController.popBackStackFrom<PlaybackRoute>()
+            }
+        }
         composable<LibraryRoute> {
             // ViewModel привязана к записи списка в back stack: переживает поворот и уход в редактор.
             val viewModel: LibraryViewModel = viewModel(factory = viewModelFactory)
@@ -56,6 +69,7 @@ fun OfflinePlayerNavHost(viewModelFactory: ViewModelProvider.Factory, modifier: 
                 events = viewModel.events,
                 onAction = viewModel::onAction,
                 onAdd = { navController.navigate(EditRoute()) { launchSingleTop = true } },
+                onPlay = { media -> navController.navigate(PlaybackRoute(media.id.toString())) { launchSingleTop = true } },
                 onEdit = { media ->
                     navController.navigate(EditRoute(mediaId = media.id.toString())) { launchSingleTop = true }
                 }

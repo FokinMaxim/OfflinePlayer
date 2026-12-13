@@ -7,6 +7,7 @@ import com.example.offlineplayer.download.MediaDownloads
 import com.example.offlineplayer.download.VideoDownloader
 import com.example.offlineplayer.download.VideoNotFoundException
 import com.example.offlineplayer.media.DownloadStatus
+import com.example.offlineplayer.media.Position
 import com.example.offlineplayer.media.SavedMedia
 import com.example.offlineplayer.media.toMediaUriOrNull
 import kotlinx.coroutines.CancellationException
@@ -133,7 +134,7 @@ class MediaEditViewModel(
                 val urlChanged = previous != null && previous.url != media.url
                 val toSave = when {
                     previous == null -> media
-                    urlChanged -> media.copy(downloadStatus = DownloadStatus.Queued, localFileName = null)
+                    urlChanged -> media.copy(position = Position(), downloadStatus = DownloadStatus.Queued, localFileName = null)
                     else -> media.copy(
                         downloadStatus = previous.downloadStatus,
                         localFileName = previous.localFileName

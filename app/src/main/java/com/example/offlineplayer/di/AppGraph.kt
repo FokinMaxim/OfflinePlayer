@@ -30,6 +30,7 @@ import com.example.offlineplayer.network.RemoteMediaApi
 import com.example.offlineplayer.network.ServerConfig
 import com.example.offlineplayer.network.createHiveApi
 import com.example.offlineplayer.network.createHiveHttpClient
+import com.example.offlineplayer.playback.PlaybackLibrary
 import com.example.offlineplayer.state.LibraryActionExecutor
 import com.example.offlineplayer.ui.edit.MediaEditViewModel
 import com.example.offlineplayer.ui.list.LibraryViewModel
@@ -149,6 +150,8 @@ class AppGraph(private val context: Context) {
             io = Dispatchers.IO
         )
     }
+
+    val playback by lazy { PlaybackLibrary(repository, downloadFiles, appScope) }
 
     private val downloader: VideoDownloader by lazy {
         YoutubeDlClient(

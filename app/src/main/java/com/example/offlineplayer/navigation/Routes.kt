@@ -14,6 +14,9 @@ import java.util.UUID
 @Serializable
 data object LibraryRoute
 
+@Serializable
+data class PlaybackRoute(val mediaId: String)
+
 /** Редактор. [mediaId] == null — создание новой записи, иначе правка существующей. */
 @Serializable
 data class EditRoute(val mediaId: String? = null) {

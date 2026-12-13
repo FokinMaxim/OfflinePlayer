@@ -80,7 +80,9 @@ class DefaultMediaRepository(
         changeLocally {
             // Время правки ставит репозиторий: по нему сервер решит, чья версия новее.
             val previous = cache.get(media.id)
-            cache.put(media.copy(changedAt = nextChangeTime(previous)))
+            // Пока редактор был открыт, фоновый плеер мог сохранить новую позицию.
+            val position = previous?.takeIf { it.url == media.url }?.position ?: media.position
+            cache.put(media.copy(position = position, changedAt = nextChangeTime(previous)))
             pendingDeletions.remove(setOf(media.id.toString()))     // «Отменить» после удаления
         }
         requestSync()
@@ -103,6 +105,17 @@ class DefaultMediaRepository(
             cache.put(media.copy(downloadStatus = status, localFileName = localFileName))
             // localVersion не трогаем: ответ сервера эти поля не перетирает (applyServerList
             // подставляет местные), и отбрасывать из-за смены статуса целую синхронизацию незачем.
+        }
+    }
+
+    /** Записываем позицию в Room; на сервер она уйдёт при очередной обычной синхронизации. */
+    override suspend fun checkpoint(id: UUID, fileName: String, seconds: Int, duration: Int?) {
+        writeMutex.withLock {
+            val current = cache.get(id) ?: return
+            if (current.localFileName != fileName) return
+            val position = current.position.copy(progressSeconds = seconds, durationSeconds = duration ?: current.position.durationSeconds)
+            if (position == current.position) return
+            cache.put(current.copy(position = position, changedAt = nextChangeTime(current)))
         }
     }
 
@@ -161,11 +174,11 @@ class DefaultMediaRepository(
         val result = api.sync(snapshot.map { it.toStorageObject(deviceId) } + keptFromServer)
 
         pendingDeletions.remove(deleted)                                         // сервер их удалил
-        applyServerList(result.mapNotNull { it.toSavedMediaOrNull() }, snapshotVersion)
+        applyServerList(result.mapNotNull { it.toSavedMediaOrNull() }, snapshot.associateBy { it.id }, snapshotVersion)
     }
 
     /** «Верим серверу»: заменяет кэш его списком, если с момента отправки не было локальных правок. */
-    private suspend fun applyServerList(remote: List<SavedMedia>, snapshotVersion: Long) {
+    private suspend fun applyServerList(remote: List<SavedMedia>, sent: Map<UUID, SavedMedia>, snapshotVersion: Long) {
         writeMutex.withLock {
             if (localVersion != snapshotVersion) {
                 log.info("sync: local changes during request, result skipped")
@@ -176,7 +189,14 @@ class DefaultMediaRepository(
             // и ответ сервера их не знает. Сохраняем свои, иначе синхронизация «забудет» файл.
             val merged = remote.map { media ->
                 localById[media.id]?.let {
-                    media.copy(downloadStatus = it.downloadStatus, localFileName = it.localFileName)
+                    // Сохранение позиции во время PATCH не отменяет обновления других карточек.
+                    val moved = it.url == media.url && it.position != sent[it.id]?.position
+                    media.copy(
+                        downloadStatus = it.downloadStatus,
+                        localFileName = it.localFileName,
+                        position = if (moved) it.position else media.position,
+                        changedAt = if (moved) maxOf(it.changedAt, media.changedAt.plusSeconds(1)) else media.changedAt
+                    )
                 } ?: media
             }
             cache.saveAll(merged)

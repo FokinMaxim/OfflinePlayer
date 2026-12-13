@@ -47,6 +47,9 @@ interface MediaRepository {
     @Throws(IOException::class)
     suspend fun updateDownload(id: UUID, status: DownloadStatus, localFileName: String?)
 
+    /** Сохранить позицию текущего файла без запуска сетевой синхронизации. */
+    suspend fun checkpoint(id: UUID, fileName: String, seconds: Int, duration: Int?)
+
     /** Удалить запись по id. Как и [save]: сначала телефон, сервер — следом. */
     @Throws(IOException::class)
     suspend fun delete(id: UUID)

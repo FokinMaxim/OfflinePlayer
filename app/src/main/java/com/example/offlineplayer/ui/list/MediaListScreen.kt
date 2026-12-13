@@ -55,6 +55,7 @@ fun MediaListScreen(
     onAction: (LibraryAction) -> Unit,
     onAdd: () -> Unit,
     onEdit: (SavedMedia) -> Unit,
+    onPlay: (SavedMedia) -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     val snackbarHostState = remember { SnackbarHostState() }
@@ -126,6 +127,7 @@ fun MediaListScreen(
                             media = media,
                             progress = state.progressById[media.id],
                             onEdit = { onEdit(media) },
+                            onPlay = { onPlay(media) },
                             onDelete = { onAction(LibraryAction.DeleteClicked(media.id)) },
                             onDownloadClick = { onAction(LibraryAction.DownloadClicked(media)) },
                             modifier = Modifier.animateItem()

@@ -67,6 +67,37 @@ class DefaultMediaRepositoryTest {
     private suspend fun DefaultMediaRepository.current() = observeLibrary().first()
 
     @Test
+    fun `checkpoint survives reopening and finish resets only progress`() = runTest {
+        val item = media("video").copy(localFileName = "video.mp4")
+        val setup = Setup(this, listOf(item))
+        setup.repository.checkpoint(item.id, "video.mp4", 12, 45)
+        setup.restart()
+        assertEquals(12, setup.repository.getMedia(item.id)?.position?.progressSeconds)
+        setup.repository.checkpoint(item.id, "old.mp4", 4, null)
+        assertEquals(12, setup.repository.getMedia(item.id)?.position?.progressSeconds)
+        setup.repository.checkpoint(item.id, "video.mp4", 0, null)
+        assertEquals(com.example.offlineplayer.media.Position(0, 45), setup.onDisk().single().position)
+        assertTrue(setup.api.calls.isEmpty())
+    }
+
+    @Test
+    fun `checkpoint during PATCH preserves both playback and the server response`() = runTest {
+        val item = media("video").copy(localFileName = "video.mp4")
+        val setup = Setup(this, listOf(item))
+        setup.api.serverObjects = listOf(media("remote").toStorageObject("other"))
+        setup.api.syncDelayMillis = 100
+        launch { setup.repository.refreshFromBackend() }
+        advanceTimeBy(50)
+        setup.repository.checkpoint(item.id, "video.mp4", 12, 45)
+        advanceUntilIdle()
+
+        assertEquals(setOf("remote", "video"), setup.onDisk().map { it.title }.toSet())
+        assertEquals(12, setup.repository.getMedia(item.id)?.position?.progressSeconds)
+        setup.repository.save(item.copy(title = "renamed"))
+        assertEquals(12, setup.repository.getMedia(item.id)?.position?.progressSeconds)
+    }
+
+    @Test
     fun `subscriber first gets the cache content`() = runTest {
         val a = media("a")
         val setup = Setup(this, initial = listOf(a))

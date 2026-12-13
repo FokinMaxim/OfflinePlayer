@@ -1,6 +1,7 @@
 package com.example.offlineplayer.ui.list
 
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -45,6 +46,7 @@ private val ItemShape = RoundedCornerShape(12.dp)
 /** Строка списка со свайпом влево: красный фон «Delete» проступает под сдвигаемой карточкой. */
 @Composable
 fun SwipeableMediaListItem(
+    onPlay: () -> Unit = {},
     media: SavedMedia,
     progress: Int?,
     onEdit: () -> Unit,
@@ -81,6 +83,7 @@ fun SwipeableMediaListItem(
             media = media,
             progress = progress,
             onEdit = onEdit,
+            onPlay = onPlay,
             onDelete = onDelete,
             onDownloadClick = onDownloadClick
         )
@@ -91,6 +94,7 @@ fun SwipeableMediaListItem(
 @Composable
 fun MediaListItem(
     media: SavedMedia,
+    onPlay: () -> Unit = {},
     progress: Int?,
     onEdit: () -> Unit,
     onDelete: () -> Unit,
@@ -106,7 +110,8 @@ fun MediaListItem(
     val content = readableContentColor(container).copy(alpha = if (media.isWatched) 0.6f else 1f)
 
     Card(
-        modifier = modifier.fillMaxWidth(),
+        modifier = modifier.fillMaxWidth().clickable(enabled = media.downloadStatus == DownloadStatus.Completed,
+            onClickLabel = "Открыть плеер", onClick = onPlay),
         shape = ItemShape,
         colors = CardDefaults.cardColors(containerColor = container, contentColor = content),
         border = BorderStroke(1.dp, Color.Black.copy(alpha = 0.2f))
