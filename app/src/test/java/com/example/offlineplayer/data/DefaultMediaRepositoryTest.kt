@@ -1,11 +1,10 @@
 package com.example.offlineplayer.data
 
 import com.example.offlineplayer.media.DownloadStatus
-import com.example.offlineplayer.media.MediaCache
-import com.example.offlineplayer.media.MediaStorage
 import com.example.offlineplayer.media.SavedMedia
 import com.example.offlineplayer.network.StorageObjectDto
 import com.example.offlineplayer.testing.FakeMediaApi
+import com.example.offlineplayer.testing.FakeMediaCache
 import com.example.offlineplayer.testing.media
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.flow.first
@@ -34,19 +33,17 @@ class DefaultMediaRepositoryTest {
         initial: List<SavedMedia> = emptyList(),
         val api: FakeMediaApi = FakeMediaApi()
     ) {
-        val file: File = File.createTempFile("repo", ".json").apply { deleteOnExit() }
         private val idFile = File.createTempFile("device", ".id").apply { delete(); deleteOnExit() }
         private val deletionsFile = File.createTempFile("deletions", ".txt").apply { delete(); deleteOnExit() }
         var now: Instant = Instant.ofEpochSecond(1_700_000_000)
 
-        init {
-            MediaStorage(file).also { storage -> initial.forEach(storage::add); storage.save() }
-        }
+        /** Переживает пересоздание репозитория — как база переживает перезапуск приложения. */
+        private val cache = FakeMediaCache(initial)
 
         var repository: DefaultMediaRepository = create()
             private set
 
-        /** Новый экземпляр поверх тех же файлов — как после перезапуска приложения. */
+        /** Новый экземпляр поверх того же хранилища — как после перезапуска приложения. */
         fun restart() {
             repository = create()
         }
@@ -54,7 +51,7 @@ class DefaultMediaRepositoryTest {
         private fun create(): DefaultMediaRepository {
             val io = StandardTestDispatcher(scope.testScheduler)
             return DefaultMediaRepository(
-                cache = MediaCache(MediaStorage(file), io),
+                cache = cache,
                 api = api,
                 deviceIdStore = DeviceIdStore(idFile, io),
                 pendingDeletions = PendingDeletions(deletionsFile, io),
@@ -63,7 +60,7 @@ class DefaultMediaRepositoryTest {
             )
         }
 
-        fun onDisk(): List<SavedMedia> = MediaStorage(file).also { it.load() }.items
+        fun onDisk(): List<SavedMedia> = cache.items
         fun serverTitles(): Set<String> = api.serverObjects.mapNotNull { it.toSavedMediaOrNull()?.title }.toSet()
     }
 

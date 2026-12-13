@@ -9,9 +9,6 @@ import kotlinx.coroutines.CoroutineName
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.flow.Flow
-import kotlinx.coroutines.flow.MutableStateFlow
-import kotlinx.coroutines.flow.filterNotNull
-import kotlinx.coroutines.flow.onStart
 import kotlinx.coroutines.flow.receiveAsFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
@@ -27,8 +24,10 @@ private const val MAX_SYNC_ATTEMPTS = 3
 /**
  * Репозиторий поверх кэша и сервера.
  *
- * Локальные правки: под [writeMutex] сначала меняется кэш, потом публикуется новая версия
- * списка ([library]). Так подписчики никогда не видят того, чего нет на диске.
+ * Своей копии списка репозиторий не держит: источник правды — кэш, он же и рассылает новую
+ * выдачу подписчикам после каждой записи. Поэтому подписчики никогда не видят того, чего нет
+ * на диске. [writeMutex] остался ради [localVersion] и ради того, чтобы «прочитать-изменить-
+ * записать» в [updateDownload] не разъехалось с одновременной правкой.
  *
  * Синхронизация (PATCH, «верим серверу»). PATCH удаляет на сервере всё, чего нет в запросе,
  * поэтому запрос собирается из свежего списка сервера:
@@ -64,8 +63,6 @@ class DefaultMediaRepository(
 
     private val log = LoggerFactory.getLogger(DefaultMediaRepository::class.java)
 
-    /** null — кэш ещё не прочитан. */
-    private val library = MutableStateFlow<List<SavedMedia>?>(null)
     private val writeMutex = Mutex()
     private val syncMutex = Mutex()
 
@@ -75,20 +72,16 @@ class DefaultMediaRepository(
     private val _syncErrors = Channel<IOException>(Channel.BUFFERED)
     override val syncErrors: Flow<IOException> = _syncErrors.receiveAsFlow()
 
-    // Первый подписчик запускает чтение кэша; пока оно идёт, подписчики ничего не получают.
-    override fun observeLibrary(): Flow<List<SavedMedia>> =
-        library.onStart { ensureLoaded() }.filterNotNull()
+    override fun observeLibrary(): Flow<List<SavedMedia>> = cache.observeAll()
 
     override suspend fun getMedia(id: UUID): SavedMedia? = cache.get(id)
 
     override suspend fun save(media: SavedMedia) {
-        changeLocally { list ->
+        changeLocally {
             // Время правки ставит репозиторий: по нему сервер решит, чья версия новее.
-            val previous = list.firstOrNull { it.id == media.id }
-            val stamped = media.copy(changedAt = nextChangeTime(previous))
-            cache.put(stamped)
-            pendingDeletions.remove(setOf(stamped.id.toString()))   // «Отменить» после удаления
-            list.filterNot { it.id == stamped.id } + stamped
+            val previous = cache.get(media.id)
+            cache.put(media.copy(changedAt = nextChangeTime(previous)))
+            pendingDeletions.remove(setOf(media.id.toString()))     // «Отменить» после удаления
         }
         requestSync()
     }
@@ -106,33 +99,27 @@ class DefaultMediaRepository(
 
     override suspend fun updateDownload(id: UUID, status: DownloadStatus, localFileName: String?) {
         writeMutex.withLock {
-            ensureLoaded()
-            val list = library.value.orEmpty()
-            val media = list.firstOrNull { it.id == id } ?: return@withLock
-            val updated = media.copy(downloadStatus = status, localFileName = localFileName)
-            cache.put(updated)
-            library.value = list.filterNot { it.id == id } + updated
+            val media = cache.get(id) ?: return@withLock
+            cache.put(media.copy(downloadStatus = status, localFileName = localFileName))
             // localVersion не трогаем: ответ сервера эти поля не перетирает (applyServerList
             // подставляет местные), и отбрасывать из-за смены статуса целую синхронизацию незачем.
         }
     }
 
     override suspend fun delete(id: UUID) {
-        changeLocally { list ->
+        changeLocally {
             cache.delete(id)
             pendingDeletions.add(id.toString())
-            list.filterNot { it.id == id }
         }
         requestSync()
     }
 
     override suspend fun refreshFromBackend() = sync()
 
-    /** Локальная правка: кэш, затем новая версия списка — под одним замком. */
-    private suspend fun changeLocally(change: suspend (List<SavedMedia>) -> List<SavedMedia>) {
+    /** Локальная правка кэша: под замком и со счётчиком, по которому синхронизация поймёт гонку. */
+    private suspend fun changeLocally(change: suspend () -> Unit) {
         writeMutex.withLock {
-            ensureLoaded()
-            library.value = change(library.value.orEmpty())
+            change()
             localVersion++
         }
     }
@@ -150,7 +137,6 @@ class DefaultMediaRepository(
     }
 
     private suspend fun sync() = syncMutex.withLock {
-        ensureLoaded()
         for (attempt in 1..MAX_SYNC_ATTEMPTS) {
             try {
                 syncOnce()
@@ -167,7 +153,7 @@ class DefaultMediaRepository(
     private suspend fun syncOnce() {
         val remote = api.fetchAll()
         val deleted = pendingDeletions.all()
-        val (snapshot, snapshotVersion) = writeMutex.withLock { library.value.orEmpty() to localVersion }
+        val (snapshot, snapshotVersion) = writeMutex.withLock { cache.loadAll() to localVersion }
         val deviceId = deviceIdStore.get()
 
         val localIds = snapshot.mapTo(HashSet()) { it.id.toString() }
@@ -185,7 +171,7 @@ class DefaultMediaRepository(
                 log.info("sync: local changes during request, result skipped")
                 return
             }
-            val localById = library.value.orEmpty().associateBy { it.id }
+            val localById = cache.loadAll().associateBy { it.id }
             // Статус загрузки и скачанный файл — свойства этого телефона: на сервер они не уходят,
             // и ответ сервера их не знает. Сохраняем свои, иначе синхронизация «забудет» файл.
             val merged = remote.map { media ->
@@ -194,16 +180,7 @@ class DefaultMediaRepository(
                 } ?: media
             }
             cache.saveAll(merged)
-            library.value = merged
             log.info("sync: {} records after merge", merged.size)
         }
-    }
-
-    /** Читает кэш в [library], если это ещё не сделано. Безопасно звать из многих корутин сразу. */
-    private suspend fun ensureLoaded() {
-        if (library.value != null) return
-        val items = cache.loadAll()
-        // Пока шло чтение, команда под writeMutex могла уже заполнить список — её версия свежее.
-        library.compareAndSet(expect = null, update = items)
     }
 }

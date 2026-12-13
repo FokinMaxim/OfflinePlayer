@@ -4,6 +4,13 @@ plugins {
     alias(libs.plugins.android.application)
     alias(libs.plugins.kotlin.compose)
     alias(libs.plugins.kotlin.serialization)
+    alias(libs.plugins.ksp)
+}
+
+// Схема базы в JSON — история того, как менялись таблицы, и основа будущих миграций.
+// Включена с первой версии: по уже установленной базе схему задним числом не восстановить.
+ksp {
+    arg("room.schemaLocation", "$projectDir/schemas")
 }
 
 // Токен сервера курса лежит в local.properties (файл не попадает в git) и
@@ -88,6 +95,8 @@ dependencies {
     implementation(libs.okhttp.logging.interceptor)
     implementation(libs.youtubedl.android)
     implementation(libs.youtubedl.ffmpeg)
+    implementation(libs.androidx.room.runtime)
+    ksp(libs.androidx.room.compiler)
 
     implementation(libs.slf4j.api)
     implementation(libs.logback.android)

@@ -9,11 +9,14 @@ import androidx.lifecycle.createSavedStateHandle
 import androidx.lifecycle.viewmodel.initializer
 import androidx.lifecycle.viewmodel.viewModelFactory
 import androidx.navigation.toRoute
+import androidx.room.Room
 import com.example.offlineplayer.BuildConfig
 import com.example.offlineplayer.data.DefaultMediaRepository
 import com.example.offlineplayer.data.DeviceIdStore
 import com.example.offlineplayer.data.MediaRepository
 import com.example.offlineplayer.data.PendingDeletions
+import com.example.offlineplayer.data.db.MediaDatabase
+import com.example.offlineplayer.data.db.RoomMediaCache
 import com.example.offlineplayer.download.DownloadConfig
 import com.example.offlineplayer.download.DownloadFiles
 import com.example.offlineplayer.download.DownloadService
@@ -21,7 +24,6 @@ import com.example.offlineplayer.download.MediaDownloads
 import com.example.offlineplayer.download.VideoDownloader
 import com.example.offlineplayer.download.YoutubeDlClient
 import com.example.offlineplayer.media.MediaCache
-import com.example.offlineplayer.media.MediaStorage
 import com.example.offlineplayer.navigation.EditRoute
 import com.example.offlineplayer.network.MediaApi
 import com.example.offlineplayer.network.RemoteMediaApi
@@ -40,7 +42,9 @@ import java.time.Instant
 
 /** Настройки, а не зависимости: меняются без правки кода компонентов. */
 class LibraryConfig(
+    /** Файл медиатеки до перехода на базу: из него делается разовый перенос. */
     val fileName: String,
+    val databaseName: String,
     val deviceIdFileName: String,
     val pendingDeletionsFileName: String,
     val downloadsDirectoryName: String
@@ -71,6 +75,7 @@ class AppGraph(private val context: Context) {
 
     private val libraryConfig = LibraryConfig(
         fileName = "saved_media.json",
+        databaseName = "media.db",
         deviceIdFileName = "device_id",
         pendingDeletionsFileName = "pending_deletions",
         downloadsDirectoryName = "downloads"
@@ -94,9 +99,26 @@ class AppGraph(private val context: Context) {
         CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     }
 
+    /**
+     * База создаётся один раз на процесс и на applicationContext: иначе каждое пересоздание
+     * Activity открывало бы ещё одно соединение к тому же файлу.
+     *
+     * `fallbackToDestructiveMigration` не включаем: медиатеку ведёт пользователь, и потерять
+     * её при обновлении приложения нельзя — лучше падение на отладке, чем тихая пустая база.
+     */
+    private val database: MediaDatabase by lazy {
+        Room.databaseBuilder(
+            context.applicationContext,
+            MediaDatabase::class.java,
+            libraryConfig.databaseName
+        ).build()
+    }
+
     private val cache: MediaCache by lazy {
-        MediaCache(
-            storage = MediaStorage(File(context.filesDir, libraryConfig.fileName)),
+        RoomMediaCache(
+            dao = database.mediaDao(),
+            // Медиатека прошлых версий: её содержимое переезжает в базу при первом обращении.
+            legacyJsonFile = File(context.filesDir, libraryConfig.fileName),
             io = Dispatchers.IO
         )
     }

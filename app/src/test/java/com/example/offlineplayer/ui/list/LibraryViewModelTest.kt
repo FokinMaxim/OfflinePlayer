@@ -11,11 +11,10 @@ import com.example.offlineplayer.data.PendingDeletions
 import com.example.offlineplayer.download.DownloadFiles
 import com.example.offlineplayer.download.MediaDownloads
 import com.example.offlineplayer.network.AuthException
-import com.example.offlineplayer.media.MediaCache
-import com.example.offlineplayer.media.MediaStorage
 import com.example.offlineplayer.state.LibraryAction
 import com.example.offlineplayer.state.LibraryActionExecutor
 import com.example.offlineplayer.testing.FakeMediaApi
+import com.example.offlineplayer.testing.FakeMediaCache
 import com.example.offlineplayer.testing.FakeMediaRepository
 import com.example.offlineplayer.testing.FakeVideoDownloader
 import com.example.offlineplayer.testing.MainDispatcherRule
@@ -257,11 +256,10 @@ class LibraryViewModelTest {
     @Test
     fun `record saved in the editor appears in the list by itself`() = runTest {
         // Настоящий репозиторий, общий для двух экранов, как в AppGraph.
-        val file = File.createTempFile("library-vm", ".json").apply { deleteOnExit() }
         val idFile = File.createTempFile("device", ".id").apply { delete(); deleteOnExit() }
         val deletionsFile = File.createTempFile("deletions", ".txt").apply { delete(); deleteOnExit() }
         val repository = DefaultMediaRepository(
-            cache = MediaCache(MediaStorage(file), mainRule.dispatcher),
+            cache = FakeMediaCache(),
             api = FakeMediaApi(),
             deviceIdStore = DeviceIdStore(idFile, mainRule.dispatcher),
             pendingDeletions = PendingDeletions(deletionsFile, mainRule.dispatcher),

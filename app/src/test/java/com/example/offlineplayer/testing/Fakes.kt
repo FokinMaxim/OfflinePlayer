@@ -5,6 +5,7 @@ import com.example.offlineplayer.download.RemoteVideoInfo
 import com.example.offlineplayer.download.VideoDownloader
 import com.example.offlineplayer.download.VideoNotFoundException
 import com.example.offlineplayer.media.DownloadStatus
+import com.example.offlineplayer.media.MediaCache
 import com.example.offlineplayer.media.SavedMedia
 import kotlinx.coroutines.CompletableDeferred
 import com.example.offlineplayer.network.MediaApi
@@ -27,6 +28,37 @@ fun media(title: String, downloadedAtMillis: Long = 1_000) = SavedMedia(
     title = title,
     downloadedAt = Instant.ofEpochMilli(downloadedAtMillis)
 )
+
+/**
+ * Кэш медиатеки в памяти: то же хранилище, что в приложении даёт база, но без неё.
+ * Один экземпляр переживает пересоздание репозитория — как база переживает перезапуск.
+ */
+class FakeMediaCache(initial: List<SavedMedia> = emptyList()) : MediaCache {
+    private val state = MutableStateFlow(initial)
+
+    /** Что сейчас «на диске» — для проверок из тестов. */
+    val items: List<SavedMedia> get() = state.value
+
+    override fun observeAll(): Flow<List<SavedMedia>> = state
+
+    override suspend fun loadAll(): List<SavedMedia> = state.value
+
+    override suspend fun get(id: UUID): SavedMedia? = state.value.firstOrNull { it.id == id }
+
+    override suspend fun saveAll(items: List<SavedMedia>) {
+        state.value = items
+    }
+
+    override suspend fun put(media: SavedMedia) {
+        state.update { list -> list.filterNot { it.id == media.id } + media }
+    }
+
+    override suspend fun delete(id: UUID): Boolean {
+        val had = state.value.any { it.id == id }
+        state.update { list -> list.filterNot { it.id == id } }
+        return had
+    }
+}
 
 /**
  * Сервер в памяти с той же логикой PATCH, что у настоящего: объекты, которых нет в запросе,
