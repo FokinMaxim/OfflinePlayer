@@ -1,52 +1,40 @@
 package com.example.offlineplayer.data
 
-import kotlinx.coroutines.CoroutineDispatcher
-import kotlinx.coroutines.sync.Mutex
-import kotlinx.coroutines.sync.withLock
-import kotlinx.coroutines.withContext
+import com.example.offlineplayer.media.*
+import kotlinx.coroutines.*
 import java.io.File
+import java.io.IOException
+import java.util.UUID
 
-/**
- * Записи, удалённые на телефоне, но ещё не удалённые на сервере. Без этого списка синхронизация
- * не отличила бы «удалил я» от «добавили на другом устройстве, а я ещё не видел» — и вернула бы
- * удалённую запись. Хранится в файле (id по одному в строке), чтобы удаление без сети
- * пережило перезапуск приложения.
- *
- * Компонент:
- * - Вход: [add], [remove], [all].
- * - Выход: множество id; файл [file].
- * - Конфигурация: [file].
- * - Зависимости: [io] — диспетчер для работы с диском.
- */
-class PendingDeletions(
-    private val file: File,
-    private val io: CoroutineDispatcher
-) {
-    private val mutex = Mutex()
-    private var ids: Set<String>? = null
+class LegacyJournalError(cause: IOException) : IOException(
+    "Не удалось прочитать старый журнал удалений. Синхронизация приостановлена", cause
+)
 
-    suspend fun all(): Set<String> = access { it }
-
-    suspend fun add(id: String) = update { it + id }
-
-    suspend fun remove(done: Set<String>) = update { it - done }
-
-    private suspend fun update(change: (Set<String>) -> Set<String>) = access { current ->
-        val next = change(current)
-        if (next != current) {
-            file.writeText(next.joinToString("\n"))
-            ids = next
+/** Читает журнал v1 до первого GET. Ошибка чтения запрещает PATCH, локальные данные доступны. */
+class PendingDeletions(private val file: File, private val io: CoroutineDispatcher) {
+    suspend fun read(): Set<UUID> = withContext(io) {
+        try {
+            if (!file.exists()) emptySet() else file.readLines().filter(String::isNotBlank).map { line ->
+                val id = runCatching { UUID.fromString(line) }.getOrNull()
+                if (id == null || id.toString() != line.lowercase()) throw IOException("Повреждён журнал удалений")
+                id
+            }.toSet()
+        } catch (e: IOException) {
+            throw LegacyJournalError(e)
         }
     }
 
-    /** Одна корутина за раз, на [io], с прочитанным файлом. */
-    private suspend fun <T> access(block: (Set<String>) -> T): T = mutex.withLock {
-        withContext(io) {
-            val current = ids ?: read().also { ids = it }
-            block(current)
+    suspend fun commit(cache: MediaCache, ids: Set<UUID>) {
+        cache.transaction {
+            for (id in ids) {
+                val status = if (cache.get(id) == null) "delete" else "conflict"
+                cache.record(Operation("legacy:$id", status, cache.nextVersion(), id.toString()))
+            }
+            cache.record(Operation("legacyDeletes", "marker", 0))
         }
     }
 
-    private fun read(): Set<String> =
-        if (file.exists()) file.readLines().filter { it.isNotBlank() }.toSet() else emptySet()
+    suspend fun retire() {
+        withContext(io) { file.delete() }
+    }
 }

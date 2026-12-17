@@ -33,7 +33,7 @@ class RoomMediaCacheTest {
     private lateinit var dao: MediaDao
     private lateinit var legacyFile: File
 
-    private fun cache() = RoomMediaCache(dao, legacyFile, Dispatchers.IO)
+    private fun cache() = RoomMediaCache(database, legacyFile, Dispatchers.IO, kotlinx.coroutines.CoroutineScope(Dispatchers.IO))
 
     @Before
     fun setUp() {
@@ -46,6 +46,7 @@ class RoomMediaCacheTest {
     @After
     fun tearDown() {
         database.close()
+        File(legacyFile.parentFile, legacyFile.name + ".bak").delete()
         legacyFile.delete()
     }
 
@@ -156,5 +157,30 @@ class RoomMediaCacheTest {
         legacyFile.writeText(backup)
         first.delete(a.id)
         assertTrue(cache().loadAll().isEmpty())
+    }
+    @Test fun emptyUpgradedRoomNeverSilentlyRestoresAnAmbiguousBackup() = runBlocking {
+        dao.record(com.example.offlineplayer.media.Operation("v1", "marker", 0))
+        val raw = listOf(savedMedia("old")).toJsonArray().toString()
+        legacyFile.writeText(raw)
+        assertTrue(cache().loadAll().isEmpty())
+        assertEquals(raw, File(legacyFile.parentFile, legacyFile.name + ".bak").readText())
+        assertEquals("legacyJson", dao.operation("json")?.status)
+        assertTrue(cache().loadAll().isEmpty())
+    }
+
+    @Test fun failedTransactionRollsBackRowAndOutbox() = runBlocking {
+        val cache = cache()
+        val media = savedMedia("a")
+        cache.put(media)
+        try {
+            cache.transaction {
+                cache.delete(media.id)
+                cache.record(com.example.offlineplayer.media.Operation("d", "offer", cache.nextVersion()))
+                throw java.io.IOException("no space")
+            }
+        } catch (_: java.io.IOException) { }
+        assertEquals(media.id, cache.get(media.id)?.id)
+        assertNull(cache.operation("d"))
+        assertEquals(0L, cache.version())
     }
 }

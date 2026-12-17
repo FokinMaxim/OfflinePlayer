@@ -18,7 +18,7 @@ import java.util.UUID
  * - Конфигурация: нет.
  * - Зависимости: нет.
  */
-interface MediaCache {
+interface MediaCache : Journal {
 
     /** Весь список, с новой выдачей после каждого изменения. */
     fun observeAll(): Flow<List<SavedMedia>>

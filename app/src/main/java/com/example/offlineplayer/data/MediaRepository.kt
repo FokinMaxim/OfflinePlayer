@@ -10,12 +10,25 @@ import java.util.UUID
  * Слой данных медиатеки: единственное, что видят ViewModel. Где лежат данные (файл, сервер)
  * и на каком потоке с ними работают, знает только реализация.
  *
- * Правки делаются на телефоне и сразу видны, даже без сети. Сервер согласует версии разных
- * устройств: после синхронизации список на телефоне заменяется тем, что вернул сервер.
+ * Правки видны после локальной транзакции даже без сети. Синхронизация применяет ответ
+ * сервера к отправленным версиям, сохраняя последующие изменения и локальные файлы.
  *
- * Всё, что наблюдают, — [Flow]; всё, что запрашивают один раз или делают, — suspend.
+ * Вход — [submit] из обработчика UI или suspend-вызов. Выход — квитанция и [Flow].
  */
 interface MediaRepository {
+    val syncState: kotlinx.coroutines.flow.StateFlow<SyncState>
+    val work: kotlinx.coroutines.flow.StateFlow<List<com.example.offlineplayer.media.Operation>>
+    /** Синхронный приём. При перегрузке квитанция сразу содержит [Busy].
+     * Для [Intent.Refresh] ждём соответствующий сетевой цикл, для правок — только запись в Room. */
+    fun submit(intent: Intent): kotlinx.coroutines.Deferred<Unit>
+    suspend fun begin(attempt: Attempt): SavedMedia?
+    suspend fun finish(attempt: Attempt, status: DownloadStatus, file: String?)
+    /** Проверяет конкретное задание и ссылки живых карточек и открытых предложений Undo. */
+    suspend fun canRemove(task: com.example.offlineplayer.media.Operation): Boolean
+    suspend fun cleaned(task: com.example.offlineplayer.media.Operation)
+    suspend fun open(session: Session): SavedMedia
+    suspend fun checkpoint(event: Checkpoint)
+
     /** Текущий список и каждая новая его версия после любого изменения. Порядок не гарантирован. */
     fun observeLibrary(): Flow<List<SavedMedia>>
 
@@ -50,7 +63,7 @@ interface MediaRepository {
     /** Сохранить позицию текущего файла без запуска сетевой синхронизации. */
     suspend fun checkpoint(id: UUID, fileName: String, seconds: Int, duration: Int?)
 
-    /** Удалить запись по id. Как и [save]: сначала телефон, сервер — следом. */
+    /** Скрыть запись по id. Удаление на сервере разрешено после истечения срока Undo. */
     @Throws(IOException::class)
     suspend fun delete(id: UUID)
 

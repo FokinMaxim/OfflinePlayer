@@ -43,7 +43,7 @@ import java.net.URI
 
 private val ItemShape = RoundedCornerShape(12.dp)
 
-/** Строка списка со свайпом влево: красный фон «Delete» проступает под сдвигаемой карточкой. */
+/** При свайпе влево под карточкой появляется красный фон. */
 @Composable
 fun SwipeableMediaListItem(
     onPlay: () -> Unit = {},
@@ -56,8 +56,14 @@ fun SwipeableMediaListItem(
 ) {
     val currentOnDelete by rememberUpdatedState(onDelete)
     val dismissState = rememberSwipeToDismissBoxState()
-    LaunchedEffect(dismissState.currentValue) {
-        if (dismissState.currentValue == SwipeToDismissBoxValue.EndToStart) currentOnDelete()
+    LaunchedEffect(dismissState) {
+        androidx.compose.runtime.snapshotFlow { dismissState.settledValue }.collect { value ->
+            if (value == SwipeToDismissBoxValue.EndToStart) {
+                // LazyColumn сохраняет состояние строки по UUID. Undo не должен повторить жест.
+                dismissState.snapTo(SwipeToDismissBoxValue.Settled)
+                currentOnDelete()
+            }
+        }
     }
 
     SwipeToDismissBox(
@@ -74,7 +80,7 @@ fun SwipeableMediaListItem(
                 contentAlignment = Alignment.CenterEnd
             ) {
                 if (swiping) {
-                    Text("Delete", color = Color.White, fontWeight = FontWeight.SemiBold)
+                    Text("Удалить", color = Color.White, fontWeight = FontWeight.SemiBold)
                 }
             }
         }

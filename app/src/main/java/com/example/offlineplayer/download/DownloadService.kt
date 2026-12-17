@@ -28,8 +28,7 @@ private const val NOTIFICATION_ID = 1
  *
  * Логики загрузки здесь нет: сервис только подписан на [MediaDownloads.active]. Запускает его
  * очередь (onWork в графе приложения), а останавливается он сам, когда у очереди кончилась
- * работа. Очередь наполняется нажатием в списке или сохранением карточки — то есть всегда при
- * открытом приложении. Это важно: запускать foreground service из фона Android запрещает.
+ * работа. До подтверждения от службы запуск внешнего процесса запрещён.
  *
  * Компонент:
  * - Вход: startForegroundService/stopService от очереди.
@@ -75,12 +74,13 @@ class DownloadService : Service() {
             )
         } catch (e: RuntimeException) {
             // Система вправе отказать: приложение ушло в фон, пока сервис стартовал, или
-            // кончилось дневное время dataSync. Загрузка продолжится без защиты, пока
-            // приложение на экране, — это лучше, чем падение.
+            // закончилось время dataSync. Ставим работу на паузу до ручного запуска.
             log.warn("the system did not allow the foreground service", e)
+            downloads.denied()
             stopSelf()
             return START_NOT_STICKY
         }
+        downloads.foreground()
         if (!watching) {
             watching = true
             scope.launch(CoroutineName("download-notification")) {
@@ -105,7 +105,7 @@ class DownloadService : Service() {
         log.warn("foreground service ran out of its daily time")
         // Останавливаем всю очередь, а не только текущую загрузку: иначе следом начнётся
         // следующая, уже без защиты сервиса, и система прибьёт приложение целиком.
-        downloads.stopAll()
+        downloads.timedOut()
         stopSelf()
     }
 

@@ -26,8 +26,9 @@ class UndoDeviceTest {
         val dao = db.mediaDao()
         val sql = db.openHelper.writableDatabase
         sql.execSQL("CREATE TABLE undo_trace (event TEXT)")
-        sql.execSQL("CREATE TRIGGER undo_d AFTER DELETE ON media WHEN OLD.title='Undo01' BEGIN INSERT INTO undo_trace VALUES ('delete'); END")
-        sql.execSQL("CREATE TRIGGER undo_i AFTER INSERT ON media WHEN NEW.title='Undo01' BEGIN INSERT INTO undo_trace VALUES ('insert'); END")
+        sql.execSQL("CREATE TRIGGER undo_d AFTER DELETE ON media WHEN OLD.title LIKE 'Undo01%' BEGIN INSERT INTO undo_trace VALUES ('delete'); END")
+        sql.execSQL("CREATE TRIGGER undo_i AFTER INSERT ON media WHEN NEW.title LIKE 'Undo01%' BEGIN INSERT INTO undo_trace VALUES ('insert'); END")
+        val suffix = InstrumentationRegistry.getArguments().getString("suffix").orEmpty()
         fun row(title: String) = runBlocking { dao.getAll().singleOrNull { it.title == title } }
         fun shown(label: String) = ui.onAllNodesWithText(label).fetchSemanticsNodes().isNotEmpty()
         fun click(label: String) {
@@ -41,15 +42,15 @@ class UndoDeviceTest {
                 val fields = ui.onAllNodes(hasSetTextAction())
                 fields[0].performTextInput(title)
                 fields[1].performTextInput("$fixture$path")
-                if (title == "Audio01") click("Podcast")
+                if (title.startsWith("Audio01")) click("Podcast")
                 ui.onNodeWithText("Сохранить").performScrollTo().performClick()
             }
             ui.waitUntil(120_000) { row(title)?.downloadStatus == "Completed" }
         }
         try {
-            val title = "Undo01"
+            val title = "Undo01$suffix"
             if (fixture != "offline") {
-                create("Audio01", "podcast.m4a")
+                create("Audio01$suffix", "podcast.m4a")
                 create(title, "master.m3u8")
             }
             sql.execSQL("DELETE FROM undo_trace")
@@ -70,6 +71,11 @@ class UndoDeviceTest {
             }
             ui.waitUntil(15_000) { shown("Отменить") }
             Log.i("Undo01", "offer DAO=${row(title)}")
+            if (InstrumentationRegistry.getArguments().getString("nearExpiry") == "true") {
+                val deadline = runBlocking { dao.pending() }.single { it.status == "offer" && it.uid == before.uid }.deadline
+                ui.waitUntil(6000) { deadline - System.currentTimeMillis() < 750 }
+                Log.i("UndoTrace", "remaining=${deadline - System.currentTimeMillis()}")
+            }
             click("Отменить")
             fun verify(stage: String) {
                 val restored = runBlocking { dao.getById(before.uid) }
@@ -89,18 +95,21 @@ class UndoDeviceTest {
             val start = android.os.SystemClock.elapsedRealtime()
             ui.waitUntil(12_000) { android.os.SystemClock.elapsedRealtime() - start > 6500 }
             verify("after deadline")
-        } finally {
+            assertFalse(runBlocking { dao.pending() }.any {
+                it.uid == before.uid && it.status in listOf("delete", "clean", "offer")
+            })
             val events = buildList {
                 sql.query("SELECT event FROM undo_trace").use { cursor ->
                     while (cursor.moveToNext()) add(cursor.getString(0))
                 }
             }
             Log.i("UndoTrace", events.toString())
+            assertEquals(listOf("delete", "insert"), events)
+        } finally {
             sql.execSQL("DROP TRIGGER undo_i")
             sql.execSQL("DROP TRIGGER undo_d")
             sql.execSQL("DROP TABLE undo_trace")
             db.close()
-            if ("insert" in events) assertEquals(listOf("delete", "insert"), events)
         }
     }
 }

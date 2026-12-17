@@ -37,7 +37,6 @@ import com.example.offlineplayer.ui.list.LibraryViewModel
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
-import org.slf4j.LoggerFactory
 import java.io.File
 import java.time.Instant
 
@@ -60,8 +59,8 @@ class LibraryConfig(
  * правка в редакторе сразу видна в библиотеке. ViewModel же у каждого экрана своя — их создаёт
  * [viewModelFactory], а хранит система (переживают поворот, очищаются при закрытии экрана).
  *
- * Почти вся работа идёт в `viewModelScope` экранов. Исключение — [appScope]: в ней репозиторий
- * отправляет правки на сервер, и эта отправка должна пережить закрытие экрана редактора.
+ * Одна очередь в репозитории живёт в [appScope]. Загрузки, синхронизация, таймеры Undo
+ * и запись позиции продолжаются при закрытии экрана.
  * Это не GlobalScope: областью владеет граф, она живёт ровно столько, сколько приложение.
  *
  * Компонент:
@@ -72,7 +71,6 @@ class LibraryConfig(
  */
 class AppGraph(private val context: Context) {
 
-    private val log = LoggerFactory.getLogger(AppGraph::class.java)
 
     private val libraryConfig = LibraryConfig(
         fileName = "saved_media.json",
@@ -112,14 +110,15 @@ class AppGraph(private val context: Context) {
             context.applicationContext,
             MediaDatabase::class.java,
             libraryConfig.databaseName
-        ).build()
+        ).addMigrations(MediaDatabase.MIGRATION_1_2).build()
     }
 
     private val cache: MediaCache by lazy {
         RoomMediaCache(
-            dao = database.mediaDao(),
+            database = database,
             // Медиатека прошлых версий: её содержимое переезжает в базу при первом обращении.
             legacyJsonFile = File(context.filesDir, libraryConfig.fileName),
+            scope = appScope,
             io = Dispatchers.IO
         )
     }
@@ -134,9 +133,10 @@ class AppGraph(private val context: Context) {
         DefaultMediaRepository(
             cache = cache,
             api = api,
-            deviceIdStore = DeviceIdStore(File(context.filesDir, libraryConfig.deviceIdFileName), Dispatchers.IO),
+            deviceIdStore = DeviceIdStore(File(context.filesDir, libraryConfig.deviceIdFileName), Dispatchers.IO, appScope),
             pendingDeletions = PendingDeletions(File(context.filesDir, libraryConfig.pendingDeletionsFileName), Dispatchers.IO),
             clock = { Instant.now() },
+            files = downloadFiles,
             syncScope = appScope
         )
     }
@@ -158,6 +158,7 @@ class AppGraph(private val context: Context) {
             context = context,
             files = downloadFiles,
             config = downloadConfig,
+            scope = appScope,
             io = Dispatchers.IO
         )
     }
@@ -172,22 +173,15 @@ class AppGraph(private val context: Context) {
             downloader = downloader,
             files = downloadFiles,
             scope = appScope,
+            requireForeground = true,
+            release = playback::release,
             onWork = { startDownloadService() }
         )
     }
 
-    /**
-     * Запуск сервиса из фона Android запрещает. Очередь наполняется только нажатием в списке
-     * или сохранением карточки, то есть при открытом приложении, но перехват всё равно нужен:
-     * отказ системы не должен ронять приложение, загрузка и без сервиса доработает на экране.
-     * Отказ прилетает разными классами (IllegalState, Security), поэтому ловим общий предок.
-     */
+    /** Подтверждение приходит из DownloadService после startForeground. */
     private fun startDownloadService() {
-        try {
-            ContextCompat.startForegroundService(context, Intent(context, DownloadService::class.java))
-        } catch (e: RuntimeException) {
-            log.warn("the system did not allow starting the download service", e)
-        }
+        ContextCompat.startForegroundService(context, Intent(context, DownloadService::class.java))
     }
 
     /** Создаёт ViewModel обоих экранов. ViewModel ничего не ищут сами — всё получают здесь. */
@@ -200,8 +194,7 @@ class AppGraph(private val context: Context) {
                 MediaEditViewModel(
                     mediaId = route.mediaUuid,
                     repository = repository,
-                    downloader = downloader,
-                    downloads = downloads
+                    downloader = downloader
                 )
             }
         }

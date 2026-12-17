@@ -13,15 +13,12 @@ import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FloatingActionButton
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.Scaffold
-import androidx.compose.material3.SnackbarDuration
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
-import androidx.compose.material3.SnackbarResult
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -60,23 +57,23 @@ fun MediaListScreen(
 ) {
     val snackbarHostState = remember { SnackbarHostState() }
 
-    // Snackbar «Отменить» — отображение состояния: он есть, пока в state есть lastDeleted.
-    val deleted = state.lastDeleted
-    LaunchedEffect(deleted) {
-        if (deleted != null) {
-            val result = snackbarHostState.showSnackbar(
-                message = "Удалено: ${deleted.title}",
-                actionLabel = "Отменить",
-                duration = SnackbarDuration.Short
-            )
-            onAction(
-                if (result == SnackbarResult.ActionPerformed) {
-                    LibraryAction.UndoDeleteClicked(deleted)
-                } else {
-                    LibraryAction.UndoOfferDismissed(deleted)
-                }
-            )
-        }
+    state.conflict?.let { task ->
+        val json = task.status == "legacyJson"
+        val source = task.status == "sourceConflict"
+        val title = if (json) "" else state.items.find { it.id == task.id }?.title ?: task.uid
+        androidx.compose.material3.AlertDialog(
+            onDismissRequest = {},
+            title = { Text(if (json) "Найдена прежняя медиатека" else if (source) "Изменился источник" else "Конфликт удаления") },
+            text = { Text(if (json) "Восстановить недостающие записи из резервной копии?"
+                else if (source) "У записи «$title» на сервере другой источник или она удалена. Оставить свою версию?"
+                else "В журнале удалений есть запись «$title». Оставить её?") },
+            confirmButton = { TextButton(onClick = { onAction(LibraryAction.Resolve(task.token, true)) }) {
+                Text(if (json) "Восстановить" else "Оставить")
+            } },
+            dismissButton = { TextButton(onClick = { onAction(LibraryAction.Resolve(task.token, false)) }) {
+                Text(if (json) "Пропустить" else if (source) "Принять с сервера" else "Удалить")
+            } }
+        )
     }
 
     // Ошибка — событие, а не состояние: показывается один раз и после поворота не возвращается.
@@ -103,7 +100,18 @@ fun MediaListScreen(
                 Text("+", fontSize = 28.sp)
             }
         },
-        snackbarHost = { SnackbarHost(snackbarHostState) }
+        snackbarHost = {
+            androidx.compose.foundation.layout.Column {
+                SnackbarHost(snackbarHostState)
+                state.offer?.let { offer ->
+                    androidx.compose.material3.Snackbar(action = {
+                        TextButton(onClick = { onAction(LibraryAction.UndoDeleteClicked(offer.token)) }) {
+                            Text("Отменить")
+                        }
+                    }) { Text("Запись удалена") }
+                }
+            }
+        }
     ) { innerPadding ->
         Box(
             modifier = Modifier
@@ -124,7 +132,7 @@ fun MediaListScreen(
                 ) {
                     items(state.items, key = { it.id.toString() }) { media ->
                         SwipeableMediaListItem(
-                            media = media,
+                            media = if (media.id in state.waiting) media.copy(downloadStatus = com.example.offlineplayer.media.DownloadStatus.Downloading) else media,
                             progress = state.progressById[media.id],
                             onEdit = { onEdit(media) },
                             onPlay = { onPlay(media) },
@@ -136,7 +144,7 @@ fun MediaListScreen(
                 }
             }
 
-            if (state.isRefreshing) {
+            if (state.isRefreshing || state.sync is com.example.offlineplayer.data.SyncState.Running) {
                 LinearProgressIndicator(
                     modifier = Modifier
                         .fillMaxWidth()

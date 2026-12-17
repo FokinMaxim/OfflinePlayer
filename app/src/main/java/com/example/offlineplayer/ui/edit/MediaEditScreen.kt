@@ -83,6 +83,7 @@ fun MediaEditScreen(
     onPickedColorConsumed: () -> Unit,
     modifier: Modifier = Modifier
 ) {
+    val draftId = rememberSaveable { (initial?.id ?: java.util.UUID.randomUUID()).toString() }
     var title by rememberSaveable { mutableStateOf(initial?.title.orEmpty()) }
     var url by rememberSaveable { mutableStateOf(initial?.url?.toString().orEmpty()) }
     var type by rememberSaveable { mutableStateOf(initial?.type ?: MediaType.Video) }
@@ -168,6 +169,7 @@ fun MediaEditScreen(
                         tagColor = tagColor,
                         watchByEpochMillis = watchByEpochMillis
                     ) ?: SavedMedia(
+                        id = java.util.UUID.fromString(draftId),
                         title = title,
                         url = validUrl,
                         type = type,

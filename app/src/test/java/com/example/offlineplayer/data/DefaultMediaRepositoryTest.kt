@@ -9,7 +9,8 @@ import com.example.offlineplayer.testing.media
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.toList
-import kotlinx.coroutines.launch
+import kotlinx.coroutines.*
+import com.example.offlineplayer.media.Operation
 import kotlinx.coroutines.test.StandardTestDispatcher
 import kotlinx.coroutines.test.TestScope
 import kotlinx.coroutines.test.UnconfinedTestDispatcher
@@ -31,32 +32,41 @@ class DefaultMediaRepositoryTest {
     private class Setup(
         private val scope: TestScope,
         initial: List<SavedMedia> = emptyList(),
-        val api: FakeMediaApi = FakeMediaApi()
+        val api: FakeMediaApi = FakeMediaApi(),
+        val storage: com.example.offlineplayer.download.DownloadFiles? = null
     ) {
         private val idFile = File.createTempFile("device", ".id").apply { delete(); deleteOnExit() }
-        private val deletionsFile = File.createTempFile("deletions", ".txt").apply { delete(); deleteOnExit() }
+        val deletionsFile = File.createTempFile("deletions", ".txt").apply { delete(); deleteOnExit() }
         var now: Instant = Instant.ofEpochSecond(1_700_000_000)
 
         /** Переживает пересоздание репозитория — как база переживает перезапуск приложения. */
-        private val cache = FakeMediaCache(initial)
+        val cache = FakeMediaCache(initial)
 
+        private var appJob: Job? = null
         var repository: DefaultMediaRepository = create()
             private set
 
         /** Новый экземпляр поверх того же хранилища — как после перезапуска приложения. */
         fun restart() {
+            appJob?.cancel()
             repository = create()
         }
 
         private fun create(): DefaultMediaRepository {
             val io = StandardTestDispatcher(scope.testScheduler)
+            val app = kotlinx.coroutines.CoroutineScope(io + kotlinx.coroutines.SupervisorJob())
+            appJob = app.coroutineContext[Job]
+            scope.backgroundScope.coroutineContext[kotlinx.coroutines.Job]?.invokeOnCompletion {
+                app.coroutineContext[kotlinx.coroutines.Job]?.cancel()
+            }
             return DefaultMediaRepository(
                 cache = cache,
                 api = api,
-                deviceIdStore = DeviceIdStore(idFile, io),
+                deviceIdStore = DeviceIdStore(idFile, io, app),
                 pendingDeletions = PendingDeletions(deletionsFile, io),
                 clock = { now },
-                syncScope = scope
+                files = storage,
+                syncScope = app
             )
         }
 
@@ -275,9 +285,9 @@ class DefaultMediaRepositoryTest {
         s.api.beforePatch = { gate.await() }
         val refresh = launch { s.repository.refreshFromBackend() }
         testScheduler.runCurrent()
-        s.repository.delete(video.id)
+        s.repository.submit(Intent.Delete(video.id, "undo")).await()
         assertTrue(s.onDisk().isEmpty())
-        s.repository.save(video)
+        s.repository.submit(Intent.Restore("undo")).await()
         assertEquals(video.id, s.onDisk().single().id)
         gate.complete(Unit)
         refresh.join()
@@ -325,7 +335,28 @@ class DefaultMediaRepositoryTest {
         repeat(30) { s.repository.checkpoint(video.id, "v.mp4", it, 45) }
         assertTrue(s.onDisk().single().changedAt <= s.now)
     }
-    @Test fun `1 delete after GET cannot return in two cycles`() = runTest {
+    @Test fun `1 delete between GET and local snapshot keeps server copy only during offer`() = runTest {
+        val video = media("v")
+        val s = Setup(this, listOf(video))
+        val remote = video.toStorageObject("tablet")
+        s.api.serverObjects = listOf(remote)
+        val fetched = CompletableDeferred<Unit>()
+        val release = CompletableDeferred<Unit>()
+        s.api.afterGet = { fetched.complete(Unit); release.await() }
+        val cycle = async { s.repository.refreshFromBackend() }
+        fetched.await()
+        s.repository.submit(Intent.Delete(video.id, "d")).await()
+        release.complete(Unit)
+        cycle.await()
+        assertTrue(s.onDisk().isEmpty())
+        assertEquals(listOf(remote), s.api.lastSent)
+        advanceUntilIdle()
+        assertEquals(2, s.api.calls.count { it == "sync" })
+        assertTrue(s.serverTitles().isEmpty())
+        assertTrue(s.onDisk().isEmpty())
+    }
+
+    @Test fun `1 delete during PATCH cannot return in two cycles`() = runTest {
         val video = media("v")
         val s = Setup(this, listOf(video))
         s.repository.refreshFromBackend()
@@ -362,5 +393,329 @@ class DefaultMediaRepositoryTest {
         gate.complete(Unit)
         advanceUntilIdle()
         assertEquals(setOf("a"), s.serverTitles())
+    }
+    @Test fun `2 and 4 failure at commit rolls back item and deletion`() = runTest {
+        val v = media("v").copy(localFileName = "v.mp4", downloadStatus = DownloadStatus.Completed)
+        val s = Setup(this, listOf(v))
+        testScheduler.runCurrent()
+        s.cache.beforeCommit = { throw IOException("disk full") }
+        val error = runCatching { s.repository.submit(Intent.Delete(v.id, "d")).await() }.exceptionOrNull()
+        assertTrue(error is IOException)
+        assertEquals(v, s.repository.getMedia(v.id))
+        assertTrue(s.cache.pending().isEmpty())
+    }
+
+    @Test fun `UNDO-01 timely tap behind a blocked write prevents expiry even after deadline`() = runTest {
+        val v = media("v").copy(localFileName = "v.mp4", downloadStatus = DownloadStatus.Completed)
+        val s = Setup(this, listOf(v))
+        s.repository.submit(Intent.Delete(v.id, "d")).await()
+        val gate = CompletableDeferred<Unit>()
+        s.cache.beforeCommit = { gate.await() }
+        val barrier = launch { s.repository.checkpoint(v.id, "v.mp4", 2, null) }
+        testScheduler.runCurrent()
+        s.now = s.now.plusMillis(4999)
+        val undo = s.repository.submit(Intent.Restore("d"))
+        advanceTimeBy(6000)
+        s.now = s.now.plusSeconds(5)
+        gate.complete(Unit)
+        barrier.join()
+        undo.await()
+        s.repository.submit(Intent.Expire("d")).await()
+        advanceUntilIdle()
+        assertEquals("v.mp4", s.onDisk().single().localFileName)
+        assertTrue(s.cache.pending().none { it.status in listOf("clean","delete","offer") })
+    }
+
+    @Test fun `UNDO-01 storage failure preserves token for a second tap`() = runTest {
+        val v = media("v")
+        val s = Setup(this, listOf(v))
+        s.repository.submit(Intent.Delete(v.id, "d")).await()
+        s.cache.beforeCommit = { throw IOException("disk") }
+        assertTrue(runCatching { s.repository.submit(Intent.Restore("d")).await() }.isFailure)
+        assertTrue(s.onDisk().isEmpty())
+        assertEquals("offer", s.repository.work.value.single().status)
+        s.cache.beforeCommit = {}
+        s.repository.submit(Intent.Restore("d")).await()
+        assertEquals(v.id, s.onDisk().single().id)
+    }
+
+    @Test fun `3 old PATCH cannot acknowledge d2 after undo`() = runTest {
+        val v = media("v")
+        val s = Setup(this, listOf(v))
+        s.repository.refreshFromBackend()
+        s.repository.submit(Intent.Delete(v.id, "d1")).await()
+        val gate = CompletableDeferred<Unit>()
+        s.api.beforePatch = { gate.await() }
+        val cycle = launch { s.repository.refreshFromBackend() }
+        testScheduler.runCurrent()
+        s.repository.submit(Intent.Restore("d1")).await()
+        s.repository.submit(Intent.Delete(v.id, "d2")).await()
+        gate.complete(Unit)
+        cycle.join()
+        assertEquals("offer", s.cache.operation("d2")?.status)
+        s.restart()
+        advanceUntilIdle()
+        assertTrue(s.serverTitles().isEmpty())
+        assertTrue(s.onDisk().isEmpty())
+    }
+
+    @Test fun `5 independent edits merge but conflicting field or missing row rejects edit`() = runTest {
+        val v = media("v")
+        val s = Setup(this, listOf(v))
+        fun edit(title: String) = Intent.Edit(EditFields(v, v.copy(title = title)))
+        val first = edit("new")
+        s.repository.submit(first).await()
+        s.repository.submit(first).await()
+        s.repository.submit(Intent.Edit(EditFields(v, v.copy(isFavorite = true)))).await()
+        assertEquals("new", s.onDisk().single().title)
+        assertTrue(s.onDisk().single().isFavorite)
+        assertTrue(runCatching { s.repository.submit(edit("other")).await() }.exceptionOrNull() is Conflict)
+        s.repository.delete(v.id)
+        assertTrue(runCatching { s.repository.submit(edit("lost")).await() }.exceptionOrNull() is Conflict)
+    }
+
+    @Test fun `6 7 10 old attempt cannot attach to a new audio source or an undo`() = runTest {
+        val s = Setup(this)
+        val v = media("v")
+        s.repository.submit(Intent.Create(v)).await()
+        val a = s.cache.operation("download:${v.id}")?.attempt() ?: error("missing attempt")
+        s.repository.begin(a)
+        val current = s.onDisk().single()
+        s.repository.submit(Intent.Edit(EditFields(current, current.copy(isOnlyAudio = true)))).await()
+        val b = requireNotNull(s.cache.operation("download:${v.id}")).attempt()
+        assertTrue(a.generation != b.generation)
+        s.repository.begin(b)
+        for (status in DownloadStatus.entries) s.repository.finish(a, status, null)
+        assertEquals(DownloadStatus.Downloading, s.onDisk().single().downloadStatus)
+        s.repository.submit(Intent.Delete(v.id, "d")).await()
+        s.repository.submit(Intent.Restore("d")).await()
+        s.repository.finish(b, DownloadStatus.Completed, "old.mp4")
+        assertEquals(DownloadStatus.Queued, s.onDisk().single().downloadStatus)
+        assertTrue(s.onDisk().single().localFileName == null)
+    }
+
+    @Test fun `15 rewind end stale tick and A B A respect session and number`() = runTest {
+        val a = media("a").copy(localFileName = "a.mp4", downloadStatus = DownloadStatus.Completed)
+        val b = a.copy(id = media("b").id)
+        val s = Setup(this, listOf(a,b))
+        val old = Session(a.id, 1, "a.mp4", "first")
+        s.repository.open(old)
+        suspend fun tick(session: Session, n: Long, seconds: Int, end: Boolean = false) =
+            s.repository.checkpoint(Checkpoint(session, n, seconds, 45, if (end) PositionEvent.Ended else PositionEvent.Seek))
+        tick(old, 1, 25)
+        tick(old, 3, 10)
+        tick(old, 2, 15)
+        s.repository.open(old.copy(id = b.id, token = "b"))
+        val next = old.copy(token = "next")
+        assertEquals(10, s.repository.open(next).position.progressSeconds)
+        tick(old, 4, 33)
+        tick(next, 1, 45, true)
+        tick(next, 2, 2)
+        assertEquals(com.example.offlineplayer.media.Position(0,45), s.repository.getMedia(a.id)?.position)
+    }
+
+    @Test fun `capacity one rejects UI preserves suspended sender and shuts down cleanly`() = runTest {
+        val owner = CoroutineScope(StandardTestDispatcher(testScheduler) + SupervisorJob())
+        val queue = CommandQueue(owner, 1)
+        val gate = CompletableDeferred<Unit>()
+        val first = queue.offer { gate.await() }
+        testScheduler.runCurrent()
+        val second = queue.offer { 2 }
+        assertTrue(runCatching { queue.offer { 3 }.await() }.exceptionOrNull() is Busy)
+        val fourth = async { queue.send { 4 } }
+        gate.complete(Unit)
+        first.await()
+        assertEquals(2, second.await())
+        assertEquals(4, fourth.await())
+        val pending = queue.offer { awaitCancellation() }
+        owner.cancel()
+        testScheduler.runCurrent()
+        assertTrue(pending.isCompleted)
+        assertTrue(queue.offer { 5 }.isCancelled)
+    }
+
+    @Test fun `capacity one shutdown releases running buffered and suspended commands`() = runTest {
+        val owner = CoroutineScope(StandardTestDispatcher(testScheduler) + SupervisorJob())
+        val queue = CommandQueue(owner, 1)
+        val running = queue.offer { awaitCancellation() }
+        testScheduler.runCurrent()
+        val buffered = queue.offer { fail("Команда не должна начаться после остановки") }
+        val sender = async { queue.send { fail("Отправитель должен получить отмену") } }
+        testScheduler.runCurrent()
+        assertTrue(listOf(running, buffered, sender).none { it.isCompleted })
+        owner.cancel()
+        testScheduler.runCurrent()
+        assertTrue(listOf(running, buffered, sender).all { it.isCancelled })
+    }
+
+    @Test fun `undo preserves local source conflict when a newer remote version wins`() = runTest {
+        val a = media("a")
+        val s = Setup(this, listOf(a))
+        val changed = a.copy(url = media("b").url)
+        s.api.failSync = true
+        s.repository.submit(Intent.Edit(EditFields(a, changed))).await()
+        advanceUntilIdle()
+        s.repository.submit(Intent.Delete(a.id, "d")).await()
+        s.api.serverObjects = listOf(a.copy(changedAt = s.now.plusSeconds(5)).toStorageObject("other"))
+        s.api.failSync = false
+        s.repository.submit(Intent.Restore("d")).await()
+        advanceUntilIdle()
+        assertEquals(changed.url, s.onDisk().single().url)
+        assertTrue(s.repository.work.value.any { it.status == "sourceConflict" })
+    }
+
+    @Test fun `response lost after PATCH refresh starts with fresh GET`() = runTest {
+        val s = Setup(this)
+        s.api.afterPatch = { throw java.net.SocketTimeoutException() }
+        s.repository.save(media("late"))
+        advanceUntilIdle()
+        assertEquals(setOf("late"), s.serverTitles())
+        assertEquals("late", s.onDisk().single().title)
+        assertTrue(s.cache.pending().any { it.status == "dirty" })
+        s.api.afterPatch = {}
+        s.restart()
+        s.repository.refreshFromBackend()
+        assertEquals(listOf("fetchAll","sync","fetchAll","sync"), s.api.calls)
+        assertTrue(s.cache.pending().none { it.status == "dirty" })
+    }
+
+    @Test fun `server must confirm deletion and local source change`() = runTest {
+        val a = media("a")
+        val s = Setup(this, listOf(a))
+        s.api.serverObjects = listOf(a.toStorageObject("other"))
+        s.repository.submit(Intent.Delete(a.id, "d")).await()
+        s.api.afterPatch = { s.api.serverObjects = listOf(a.toStorageObject("other")) }
+        advanceUntilIdle()
+        assertTrue(s.onDisk().isEmpty())
+        assertEquals("delete", s.cache.operation("d")?.status)
+        s.api.afterPatch = {}
+        s.repository.refreshFromBackend()
+        assertEquals("done", s.cache.operation("d")?.status)
+    }
+
+    @Test fun `6 incompatible server answer retains new source for explicit resolution`() = runTest {
+        val a = media("a")
+        val s = Setup(this, listOf(a))
+        s.api.serverObjects = listOf(a.copy(changedAt = s.now.plusSeconds(5)).toStorageObject("other"))
+        val changed = a.copy(url = media("b").url)
+        s.repository.submit(Intent.Edit(EditFields(a, changed))).await()
+        advanceUntilIdle()
+        val conflict = s.repository.work.value.single { it.status == "sourceConflict" }
+        assertEquals(changed.url, s.onDisk().single().url)
+        s.repository.submit(Intent.Resolve(conflict.token, true)).await()
+        advanceUntilIdle()
+        assertEquals(changed.url, s.api.serverObjects.single().toSavedMediaOrNull()?.url)
+    }
+
+    @Test fun `18 progress follows compatible newer metadata from tablet`() = runTest {
+        val a = media("a").copy(localFileName = "v.mp4")
+        val s = Setup(this, listOf(a))
+        s.api.serverObjects = listOf(a.copy(changedAt = s.now, title = "tablet").toStorageObject("other"))
+        repeat(30) { s.repository.checkpoint(a.id, "v.mp4", it, 60) }
+        s.repository.refreshFromBackend()
+        assertEquals("tablet", s.onDisk().single().title)
+        assertEquals(29, s.onDisk().single().position.progressSeconds)
+        assertEquals(s.now.epochSecond + 1, s.api.serverObjects.single().changedAt)
+    }
+
+    @Test fun `unreadable deletion journal defers HTTP and preserves local video`() = runTest {
+        val a = media("a").copy(localFileName = "v.mp4")
+        val s = Setup(this, listOf(a))
+        s.deletionsFile.writeText("broken")
+        assertTrue(runCatching { s.repository.refreshFromBackend() }.isFailure)
+        assertTrue(s.api.calls.isEmpty())
+        assertEquals(a, s.repository.getMedia(a.id))
+        s.deletionsFile.writeText(a.id.toString())
+        assertTrue(runCatching { s.repository.refreshFromBackend() }.exceptionOrNull() is Conflict)
+        assertTrue("sync" !in s.api.calls)
+        val conflict = s.repository.work.value.single { it.status == "conflict" }
+        s.repository.submit(Intent.Resolve(conflict.token, true)).await()
+        advanceUntilIdle()
+        assertEquals(setOf("a"), s.serverTitles())
+    }
+
+    @Test fun `9 restart expires A but still offers B and rejects late undo A`() = runTest {
+        val a = media("a")
+        val b = media("b")
+        val s = Setup(this, listOf(a,b))
+        s.repository.submit(Intent.Delete(a.id,"a")).await()
+        s.now = s.now.plusSeconds(3)
+        s.repository.submit(Intent.Delete(b.id,"b")).await()
+        s.now = s.now.plusSeconds(2)
+        s.restart()
+        testScheduler.runCurrent()
+        assertTrue(s.repository.work.value.any { it.status == "clean" && it.id == a.id })
+        assertTrue(runCatching { s.repository.submit(Intent.Restore("a")).await() }.isFailure)
+        s.repository.submit(Intent.Restore("b")).await()
+        advanceUntilIdle()
+        assertEquals(b.id, s.onDisk().single().id)
+    }
+    @Test fun `recover file published just before process death without running downloader`() = runTest {
+        val dir = java.nio.file.Files.createTempDirectory("publish").toFile()
+        val files = com.example.offlineplayer.download.DownloadFiles(dir, StandardTestDispatcher(testScheduler))
+        val s = Setup(this, storage = files)
+        val a = media("a")
+        try {
+            s.repository.submit(Intent.Create(a)).await()
+            val attempt = requireNotNull(s.cache.operation("download:${a.id}")).attempt()
+            s.repository.begin(attempt)
+            File(files.outputTemplate(attempt).replace("%(ext)s", "mp4")).writeText("video")
+            val name = files.publish(attempt)
+            s.restart()
+            advanceUntilIdle()
+            assertEquals(DownloadStatus.Completed, s.onDisk().single().downloadStatus)
+            assertEquals(name, s.onDisk().single().localFileName)
+            assertTrue(s.cache.operation("download:${a.id}") == null)
+            files.resolve(name).delete()
+            s.restart()
+            advanceUntilIdle()
+            assertEquals(DownloadStatus.Failed, s.onDisk().single().downloadStatus)
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test fun `delete and position and save commit while PATCH is blocked`() = runTest {
+        val a = media("a").copy(localFileName = "a.mp4")
+        val b = media("b")
+        val s = Setup(this, listOf(a,b))
+        val gate = CompletableDeferred<Unit>()
+        val entered = CompletableDeferred<Unit>()
+        s.api.beforePatch = { entered.complete(Unit); gate.await() }
+        val refresh = async { s.repository.refreshFromBackend() }
+        entered.await()
+        s.repository.checkpoint(a.id, "a.mp4", 13, 30)
+        s.repository.submit(Intent.Delete(b.id, "b")).await()
+        s.repository.save(media("c"))
+        assertTrue(!refresh.isCompleted)
+        assertEquals(13, s.repository.getMedia(a.id)?.position?.progressSeconds)
+        assertTrue(s.repository.getMedia(b.id) == null)
+        assertEquals(setOf("a","c"), s.onDisk().map { it.title }.toSet())
+        gate.complete(Unit)
+        advanceUntilIdle()
+        assertEquals(setOf("a","c"), s.serverTitles())
+    }
+    @Test fun `10 15 duplicate finish during offer and late player after undo leave file intact`() = runTest {
+        val v = media("v").copy(localFileName = "v.mp4", downloadStatus = DownloadStatus.Completed)
+        val s = Setup(this, listOf(v))
+        val session = Session(v.id, v.generation, "v.mp4", "old")
+        s.repository.open(session)
+        s.repository.submit(Intent.Delete(v.id, "d")).await()
+        s.repository.finish(Attempt(v.id, v.generation, "old"), DownloadStatus.Completed, "v.mp4")
+        assertTrue(s.repository.work.value.none { it.status == "orphan" || it.status == "clean" })
+        s.repository.submit(Intent.Restore("d")).await()
+        s.repository.checkpoint(Checkpoint(session, 10, 23, 45, PositionEvent.Pause))
+        assertEquals(v.position, s.onDisk().single().position)
+        assertEquals(v.localFileName, s.onDisk().single().localFileName)
+    }
+
+    @Test fun `cancelled transport does not strand next refresh`() = runTest {
+        val s = Setup(this)
+        s.api.beforePatch = { throw CancellationException() }
+        assertTrue(runCatching { s.repository.refreshFromBackend() }.exceptionOrNull() is CancellationException)
+        s.api.beforePatch = {}
+        s.repository.refreshFromBackend()
+        assertEquals(SyncState.Idle, s.repository.syncState.value)
+        assertEquals(2, s.api.calls.count { it == "sync" })
     }
 }

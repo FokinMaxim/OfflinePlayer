@@ -39,7 +39,10 @@ data class MediaEntity(
     val isFavorite: Boolean,
     val isWatched: Boolean,
     val tagColorArgb: Int,
-    val watchByEpochMillis: Long?
+    val watchByEpochMillis: Long?,
+    @androidx.room.ColumnInfo(defaultValue = "0") val localVersion: Long = 0,
+    @androidx.room.ColumnInfo(defaultValue = "1") val generation: Long = 1,
+    @androidx.room.ColumnInfo(defaultValue = "0") val positionVersion: Long = 0
 )
 
 fun SavedMedia.toEntity(): MediaEntity = MediaEntity(
@@ -58,7 +61,10 @@ fun SavedMedia.toEntity(): MediaEntity = MediaEntity(
     isFavorite = isFavorite,
     isWatched = isWatched,
     tagColorArgb = tagColor.toArgb(),
-    watchByEpochMillis = watchByEpochMillis
+    watchByEpochMillis = watchByEpochMillis,
+    localVersion = localVersion,
+    generation = generation,
+    positionVersion = positionVersion
 )
 
 /**
@@ -88,7 +94,10 @@ fun MediaEntity.toSavedMediaOrNull(): SavedMedia? = runCatching {
         isFavorite = isFavorite,
         isWatched = isWatched,
         tagColor = Color(tagColorArgb),
-        watchByEpochMillis = watchByEpochMillis
+        watchByEpochMillis = watchByEpochMillis,
+        localVersion = localVersion,
+        generation = generation,
+        positionVersion = positionVersion
     )
 }.getOrNull()
 

@@ -1,6 +1,9 @@
 package com.example.offlineplayer.testing
 
-import com.example.offlineplayer.data.MediaRepository
+import com.example.offlineplayer.data.*
+import com.example.offlineplayer.media.Operation
+import com.example.offlineplayer.network.ObjectsResponse
+import kotlinx.coroutines.*
 import com.example.offlineplayer.download.RemoteVideoInfo
 import com.example.offlineplayer.download.VideoDownloader
 import com.example.offlineplayer.download.VideoNotFoundException
@@ -35,6 +38,23 @@ fun media(title: String, downloadedAtMillis: Long = 1_000) = SavedMedia(
  */
 class FakeMediaCache(initial: List<SavedMedia> = emptyList()) : MediaCache {
     private val state = MutableStateFlow(initial)
+    val journal = mutableMapOf<String, Operation>()
+    var beforeCommit: suspend () -> Unit = {}
+    override suspend fun operation(token: String) = journal[token]
+    override suspend fun record(op: Operation) { journal[op.token] = op }
+    override suspend fun forget(token: String) { journal.remove(token) }
+    override suspend fun pending() = journal.values.filterNot { it.status in listOf("counter","done","marker") }.sortedBy { it.version }
+    override suspend fun <T> transaction(block: suspend () -> T): T {
+        val old = journal.toMap()
+        val rows = state.value
+        return try { block().also { beforeCommit() } }
+        catch (t: Throwable) {
+            state.value = rows
+            journal.clear()
+            journal.putAll(old)
+            throw t
+        }
+    }
 
     /** Что сейчас «на диске» — для проверок из тестов. */
     val items: List<SavedMedia> get() = state.value
@@ -66,6 +86,8 @@ class FakeMediaCache(initial: List<SavedMedia> = emptyList()) : MediaCache {
  */
 class FakeMediaApi(var serverObjects: List<StorageObjectDto> = emptyList()) : MediaApi {
     val calls = mutableListOf<String>()
+    var afterGet: suspend () -> Unit = {}
+    var afterPatch: suspend () -> Unit = {}
     var beforePatch: suspend () -> Unit = {}
     var failSync = false
     var syncDelayMillis = 0L
@@ -76,13 +98,15 @@ class FakeMediaApi(var serverObjects: List<StorageObjectDto> = emptyList()) : Me
     /** Что клиент отправил последним PATCH. */
     var lastSent: List<StorageObjectDto> = emptyList()
 
-    override suspend fun fetchAll(): List<StorageObjectDto> {
+    override suspend fun fetchAll(): ObjectsResponse {
         calls += "fetchAll"
         if (failSync) throw IOException("offline")
-        return serverObjects
+        val response = ObjectsResponse(serverObjects, calls.size.toLong())
+        afterGet()
+        return response
     }
 
-    override suspend fun sync(objects: List<StorageObjectDto>): List<StorageObjectDto> {
+    override suspend fun sync(objects: List<StorageObjectDto>, revision: Long): ObjectsResponse {
         calls += "sync"
         beforePatch()
         delay(syncDelayMillis)
@@ -97,7 +121,8 @@ class FakeMediaApi(var serverObjects: List<StorageObjectDto> = emptyList()) : Me
         serverObjects = objects.map { client ->
             serverById[client.id]?.takeIf { it.changedAt >= client.changedAt } ?: client
         }
-        return serverObjects
+        afterPatch()
+        return ObjectsResponse(serverObjects, calls.size.toLong())
     }
 }
 
@@ -107,6 +132,64 @@ class FakeMediaApi(var serverObjects: List<StorageObjectDto> = emptyList()) : Me
  */
 class FakeMediaRepository(initial: List<SavedMedia> = emptyList()) : MediaRepository {
     val items = MutableStateFlow(initial)
+    override val work = MutableStateFlow<List<Operation>>(emptyList())
+    override val syncState = MutableStateFlow<SyncState>(SyncState.Idle)
+    private val deleted = mutableMapOf<String, SavedMedia>()
+    var scope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
+    override fun submit(intent: Intent): Deferred<Unit> = scope.async {
+        when (intent) {
+            Intent.Refresh -> refreshFromBackend()
+            is Intent.Create -> {
+                save(intent.item)
+                start(Attempt(intent.item.id, intent.item.generation, UUID.randomUUID().toString()))
+            }
+            is Intent.Edit -> {
+                val current = getMedia(intent.fields.id) ?: throw Conflict()
+                val changed = intent.fields.apply(current)
+                if (current.sameSource(changed)) save(changed) else {
+                    val item = changed.copy(generation = current.generation + 1,
+                        downloadStatus = DownloadStatus.Queued, localFileName = null)
+                    save(item)
+                    work.value += Operation("clean", "clean", 0, current.id.toString(), current.generation,
+                        payload = current.localFileName)
+                    start(Attempt(item.id, item.generation, UUID.randomUUID().toString()))
+                }
+            }
+            is Intent.Delete -> {
+                val item = getMedia(intent.id) ?: throw Conflict()
+                delete(intent.id)
+                deleted[intent.token] = item
+                work.value += Operation(intent.token, "offer", 1, item.id.toString())
+            }
+            is Intent.Restore -> {
+                save(deleted.getValue(intent.token))
+                work.value = work.value.filterNot { it.token == intent.token }
+            }
+            is Intent.Start -> start(intent.attempt)
+            is Intent.Pause -> finish(intent.attempt, DownloadStatus.Queued, null)
+            is Intent.Resolve, is Intent.Expire -> Unit
+        }
+    }
+    private fun start(a: Attempt) {
+        work.value += Operation("download:${a.id}", "waiting", 0, a.id.toString(), a.generation, payload = a.token)
+    }
+    override suspend fun begin(attempt: Attempt): SavedMedia? {
+        val item = getMedia(attempt.id) ?: return null
+        work.value = work.value.map { if (it.payload == attempt.token) it.copy(status = "running") else it }
+        updateDownload(item.id, DownloadStatus.Downloading, null)
+        return item
+    }
+    override suspend fun finish(attempt: Attempt, status: DownloadStatus, file: String?) {
+        if (work.value.none { it.payload == attempt.token }) return
+        work.value = work.value.filterNot { it.payload == attempt.token }
+        updateDownload(attempt.id, status, file)
+    }
+    override suspend fun canRemove(task: Operation) = task in work.value && items.value.none { it.localFileName == task.payload }
+    override suspend fun cleaned(task: Operation) { work.value -= task }
+    override suspend fun open(session: Session) = requireNotNull(getMedia(session.id))
+    override suspend fun checkpoint(event: Checkpoint) {
+        checkpoint(event.session.id, event.session.file, event.seconds, event.duration)
+    }
     var refreshDelays: List<Long> = emptyList()
     var failRefresh = false
     var failDelete = false
@@ -122,7 +205,14 @@ class FakeMediaRepository(initial: List<SavedMedia> = emptyList()) : MediaReposi
     /** Имитирует ошибку фоновой синхронизации. */
     suspend fun failBackgroundSync(e: IOException) = syncErrorChannel.send(e)
 
-    override fun observeLibrary(): Flow<List<SavedMedia>> = items
+    var failSubscription = false
+    override fun observeLibrary(): Flow<List<SavedMedia>> = kotlinx.coroutines.flow.flow {
+        if (failSubscription) {
+            failSubscription = false
+            throw IOException("read failed")
+        }
+        items.collect { emit(it) }
+    }
 
     override suspend fun getMedia(id: UUID): SavedMedia? {
         if (failGetMedia) throw IOException("disk failed")
@@ -192,20 +282,23 @@ class FakeVideoDownloader : VideoDownloader {
     /** Что вернёт [fetchInfo]; null — ролик не найден. */
     var info: RemoteVideoInfo? = RemoteVideoInfo(title = "Ролик", durationSeconds = 60)
     /** Чем [fetchInfo] сломается вместо ответа — так ведёт себя чужой процесс под нами. */
+    var checkGate: CompletableDeferred<Unit>? = null
     var infoFailure: Throwable? = null
 
     override suspend fun fetchInfo(url: String): RemoteVideoInfo {
         checkedUrls += url
+        checkGate?.await()
         infoFailure?.let { throw it }
         return info ?: throw VideoNotFoundException("Ролик не найден")
     }
 
     override suspend fun download(
-        id: UUID,
+        attempt: Attempt,
         url: String,
         audioOnly: Boolean,
         onProgress: (Int) -> Unit
     ): String {
+        val id = attempt.id
         startedIds += id
         audioOnlyById[id] = audioOnly
         progressSinks[id] = onProgress

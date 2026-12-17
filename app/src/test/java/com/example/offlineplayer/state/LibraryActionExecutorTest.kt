@@ -26,13 +26,14 @@ class LibraryActionExecutorTest {
     private val c = media("c", 3_000)
 
     @Test
-    fun `delete removes the item and remembers it for undo`() {
+    fun `delete waits for the local commit`() {
         val before = LibraryState(items = listOf(b, a))
 
         val after = executor.execute(before, LibraryAction.DeleteClicked(a.id))
 
-        assertEquals(listOf(b), after.items)
-        assertEquals(a, after.lastDeleted)
+        assertEquals(before.items, after.items)
+        assertNull(after.offer)
+        assertTrue(after.command is com.example.offlineplayer.data.Intent.Delete)
     }
 
     @Test
@@ -43,13 +44,12 @@ class LibraryActionExecutorTest {
     }
 
     @Test
-    fun `undo puts the item back in its place and clears the offer`() {
-        val before = LibraryState(items = listOf(c, a), lastDeleted = b)
-
-        val after = executor.execute(before, LibraryAction.UndoDeleteClicked(b))
-
-        assertEquals(listOf(c, b, a), after.items)
-        assertNull(after.lastDeleted)
+    fun `undo does not optimistically restore a snapshot`() {
+        val offer = com.example.offlineplayer.media.Operation("token", "offer", 1, b.id.toString())
+        val before = LibraryState(items = listOf(c, a), offer = offer)
+        val after = executor.execute(before, LibraryAction.UndoDeleteClicked("token"))
+        assertEquals(before.items, after.items)
+        assertEquals(com.example.offlineplayer.data.Intent.Restore("token"), after.command)
     }
 
     @Test
@@ -94,10 +94,9 @@ class LibraryActionExecutorTest {
     }
 
     @Test
-    fun `undo offer can be dismissed`() {
-        val after = executor.execute(LibraryState(lastDeleted = a), LibraryAction.UndoOfferDismissed(a))
-
-        assertNull(after.lastDeleted)
+    fun `stale undo cannot restore another token`() {
+        val before = LibraryState(offer = com.example.offlineplayer.media.Operation("b", "offer", 1))
+        assertSame(before, executor.execute(before, LibraryAction.UndoDeleteClicked("a")))
     }
 
     @Test

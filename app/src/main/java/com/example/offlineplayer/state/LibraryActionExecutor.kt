@@ -1,64 +1,33 @@
 package com.example.offlineplayer.state
 
-import com.example.offlineplayer.media.SavedMedia
+import com.example.offlineplayer.data.Intent
 
 /**
- * Исполнитель действий: S' = f(S, A). Единственное место, где рождается новое состояние.
- * Чистая функция: ни диска, ни сети, ни потоков — поэтому проверяется обычным unit-тестом.
- *
- * Компонент:
- * - Вход: текущее состояние и действие.
- * - Выход: новое состояние.
- * - Конфигурация: нет.
- * - Зависимости: нет.
+ * Компонент. Вход — состояние и действие. Выход — следующее состояние и принятая команда.
+ * Конфигурации и зависимостей нет. Ошибка и завершение старого запроса отбрасываются вместе.
  */
 class LibraryActionExecutor {
-
     fun execute(state: LibraryState, action: LibraryAction): LibraryState = when (action) {
-        LibraryAction.RefreshRequested -> state.copy(
-            isRefreshing = true,
-            refreshRequestId = state.refreshRequestId + 1
-        )
-
-        // Удаление и отмена применяются сразу, не дожидаясь репозитория: строка уезжает
-        // вместе с жестом свайпа. Репозиторий потом пришлёт тот же список.
-        is LibraryAction.DeleteClicked -> {
-            val media = state.items.firstOrNull { it.id == action.id }
-            if (media == null) {
-                state
-            } else {
-                state.copy(items = state.items - media, lastDeleted = media)
-            }
-        }
-
-        is LibraryAction.UndoDeleteClicked -> state.copy(
-            items = state.items.with(action.media),
-            lastDeleted = null
-        )
-
-        is LibraryAction.UndoOfferDismissed -> state.copy(lastDeleted = null)
-
-        // Состояние не меняется: нажатие — это команда очереди загрузок, а новый статус
-        // придёт обратно обычным LibraryChanged, когда репозиторий его запишет.
+        LibraryAction.CommandAccepted -> state.copy(command = null)
+        LibraryAction.RefreshRequested -> state.copy(isRefreshing = true,
+            refreshRequestId = state.refreshRequestId + 1, command = Intent.Refresh)
+        is LibraryAction.DeleteClicked ->
+            if (state.items.none { it.id == action.id }) state
+            else state.copy(command = Intent.Delete(action.id, action.token))
+        is LibraryAction.UndoDeleteClicked ->
+            if (state.offer?.token != action.token) state
+            else state.copy(command = Intent.Restore(action.token))
+        is LibraryAction.Resolve -> state.copy(command = Intent.Resolve(action.token, action.keep))
         is LibraryAction.DownloadClicked -> state
-
         is LibraryAction.LibraryChanged -> state.copy(
-            items = action.items.sortedByDescending { it.downloadedAt },
-            isLoading = false
-        )
-
+            items = action.items.sortedByDescending { it.downloadedAt }, isLoading = false)
+        is LibraryAction.WorkChanged -> state.copy(
+            offer = action.tasks.lastOrNull { it.status == "offer" },
+            conflict = action.tasks.firstOrNull { it.status in setOf("conflict", "legacyJson", "sourceConflict") },
+            waiting = action.tasks.filter { it.status == "waiting" }.map { it.id }.toSet())
+        is LibraryAction.SyncChanged -> state.copy(sync = action.state)
         is LibraryAction.DownloadProgressChanged -> state.copy(progressById = action.progressById)
-
-        // Завершение устаревшего обновления не гасит индикатор: более новое ещё идёт.
-        is LibraryAction.RefreshFinished ->
-            if (action.requestId < state.refreshRequestId) {
-                state
-            } else {
-                state.copy(isRefreshing = false)
-            }
+        is LibraryAction.RefreshFinished -> if (action.requestId != state.refreshRequestId) state
+            else state.copy(isRefreshing = false)
     }
-
-    /** Вставка или замена по id с сохранением порядка «новые сверху». */
-    private fun List<SavedMedia>.with(media: SavedMedia): List<SavedMedia> =
-        (filterNot { it.id == media.id } + media).sortedByDescending { it.downloadedAt }
 }

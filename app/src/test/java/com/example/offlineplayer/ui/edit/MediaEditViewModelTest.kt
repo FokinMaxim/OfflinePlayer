@@ -58,12 +58,10 @@ class MediaEditViewModelTest {
         )
     }
 
-    private fun viewModel(mediaId: UUID?, repository: FakeMediaRepository) = MediaEditViewModel(
-        mediaId = mediaId,
-        repository = repository,
-        downloader = downloader,
-        downloads = downloads(repository)
-    )
+    private fun viewModel(mediaId: UUID?, repository: FakeMediaRepository): MediaEditViewModel {
+        downloads(repository)
+        return MediaEditViewModel(mediaId, repository, downloader)
+    }
 
     private fun editing(state: MediaEditState) = state as MediaEditState.Editing
 
@@ -102,7 +100,9 @@ class MediaEditViewModelTest {
         assertTrue(editing(vm.state.value).isSaving)
 
         assertEquals(MediaEditEvent.Saved, vm.events.first())
-        assertEquals(listOf(a), repository.items.value)
+        assertEquals(a.id, repository.items.value.single().id)
+        advanceUntilIdle()
+        assertEquals(listOf(a.copy(downloadStatus = DownloadStatus.Downloading)), repository.items.value)
     }
 
     @Test
@@ -190,7 +190,7 @@ class MediaEditViewModelTest {
     fun `a new link throws away the old file and downloads again`() = runTest {
         val downloaded = a.copy(downloadStatus = DownloadStatus.Completed, localFileName = "a.mp4")
         val repository = FakeMediaRepository(listOf(downloaded))
-        val file = File(downloadDirectory.apply { mkdirs() }, "${a.id}.mp4").apply { writeText("video") }
+        val file = File(downloadDirectory.apply { mkdirs() }, "a.mp4").apply { writeText("video") }
         val vm = viewModel(mediaId = a.id, repository = repository)
         advanceUntilIdle()
 
@@ -271,5 +271,19 @@ class MediaEditViewModelTest {
         vm.onUrlChanged(a.url.toString())
         advanceUntilIdle()
         assertEquals(2, downloader.checkedUrls.size)
+    }
+    @Test fun `14 completion A during debounce B cannot repopulate the form`() = runTest {
+        val vm = viewModel(null, FakeMediaRepository())
+        val gate = kotlinx.coroutines.CompletableDeferred<Unit>()
+        downloader.checkGate = gate
+        vm.onUrlChanged(a.url.toString())
+        advanceTimeBy(801)
+        assertEquals(UrlCheck.Checking, editing(vm.state.value).urlCheck)
+        vm.onUrlChanged("https://example.org/b")
+        gate.complete(Unit)
+        advanceTimeBy(400)
+        assertEquals(UrlCheck.Idle, editing(vm.state.value).urlCheck)
+        advanceUntilIdle()
+        assertTrue(editing(vm.state.value).urlCheck is UrlCheck.Found)
     }
 }

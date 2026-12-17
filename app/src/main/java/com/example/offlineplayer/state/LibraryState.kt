@@ -21,8 +21,11 @@ data class LibraryState(
     val isLoading: Boolean = false,
     /** Идёт обновление с сервера; список при этом остаётся на экране. */
     val isRefreshing: Boolean = false,
-    /** Последняя удалённая запись; пока она не null, пользователю предлагается «Отменить». */
-    val lastDeleted: SavedMedia? = null,
+    val offer: com.example.offlineplayer.media.Operation? = null,
+    val conflict: com.example.offlineplayer.media.Operation? = null,
+    val waiting: Set<UUID> = emptySet(),
+    val command: com.example.offlineplayer.data.Intent? = null,
+    val sync: com.example.offlineplayer.data.SyncState = com.example.offlineplayer.data.SyncState.Idle,
     /**
      * Проценты идущих загрузок по id записи. Состояние экрана, а не медиатеки: на диск их
      * не пишут, после перезапуска их нет, а строка без процентов показывает просто статус.

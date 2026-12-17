@@ -1,9 +1,6 @@
 package com.example.offlineplayer.network
 
-import kotlinx.coroutines.sync.Mutex
-import kotlinx.coroutines.sync.withLock
 import kotlinx.serialization.SerializationException
-import org.slf4j.LoggerFactory
 import retrofit2.HttpException
 import java.io.IOException
 
@@ -16,11 +13,11 @@ private const val BAD_REQUEST = 400
  * [MediaApi] поверх настоящего сервера курса.
  *
  * Ревизия: сервер принимает изменение, только если клиент знает его текущую ревизию
- * (заголовок `X-Last-Known-Revision`). Ревизия запоминается из каждого ответа. Если сервер
+ * (заголовок `X-Last-Known-Revision`). Каждый ответ содержит ревизию. Если сервер
  * ответил `400 unsynchronizedData`, значит, данные изменили с другого устройства: наружу уходит
  * [OutdatedRevisionException], а перечитать данные и собрать список заново — дело репозитория.
  *
- * Запросы идут по одному ([mutex]): каждый опирается на ревизию, полученную предыдущим.
+ * Принимает явную ревизию. Согласованием пакетов занимается LibrarySync.
  *
  * Компонент:
  * - Вход: вызовы [MediaApi].
@@ -30,32 +27,14 @@ private const val BAD_REQUEST = 400
  */
 class RemoteMediaApi(private val api: HiveApi) : MediaApi {
 
-    private val log = LoggerFactory.getLogger(RemoteMediaApi::class.java)
+    override suspend fun fetchAll(): ObjectsResponse = request { api.getAll() }
 
-    private val mutex = Mutex()
-
-    // Трогается только под [mutex].
-    private var revision: Long? = null
-
-    override suspend fun fetchAll(): List<StorageObjectDto> = mutex.withLock { loadAll().objects }
-
-    override suspend fun sync(objects: List<StorageObjectDto>): List<StorageObjectDto> = mutex.withLock {
-        val knownRevision = revision ?: loadAll().revision
-        val response = request { api.patch(knownRevision, PatchRequest(objects)) }
-        revision = response.revision
-        log.info("sync: {} sent, {} results, revision {}", objects.size, response.results.size, response.revision)
-        // "removed" — удалён на сервере; "kept" без объекта — был удалён раньше. Остальное — актуальный список.
-        response.results.filter { it.action != ACTION_REMOVED }.mapNotNull { it.item }
+    override suspend fun sync(objects: List<StorageObjectDto>, revision: Long): ObjectsResponse {
+        val response = request { api.patch(revision, PatchRequest(objects)) }
+        val items = response.results.filter { it.action != ACTION_REMOVED }.mapNotNull { it.item }
+        return ObjectsResponse(items, response.revision)
     }
 
-    /** GET objects; запоминает ревизию. Вызывать под [mutex]. */
-    private suspend fun loadAll(): ObjectsResponse =
-        request { api.getAll() }.also { revision = it.revision }
-
-    /**
-     * Выполняет запрос и переводит ошибки Retrofit в ошибки слоя: все — [IOException].
-     * CancellationException сюда не попадает: ловятся только конкретные типы.
-     */
     private suspend fun <T> request(call: suspend () -> T): T = try {
         call()
     } catch (e: HttpException) {
@@ -72,7 +51,6 @@ class RemoteMediaApi(private val api: HiveApi) : MediaApi {
             .getOrNull()
             ?: message()
         if (code() == BAD_REQUEST && reason == UNSYNCHRONIZED_DATA) {
-            log.info("revision {} is outdated", revision)
             return OutdatedRevisionException()
         }
         return ServerException(code(), reason)

@@ -7,10 +7,7 @@ import com.yausername.youtubedl_android.YoutubeDLException
 import com.yausername.youtubedl_android.YoutubeDLRequest
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
-import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.runInterruptible
-import kotlinx.coroutines.sync.Mutex
-import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import org.slf4j.LoggerFactory
 import java.io.IOException
@@ -48,7 +45,7 @@ class DownloadConfig(
  * Все вызовы библиотеки блокирующие и порождают отдельный процесс, поэтому каждый уходит
  * на [io] через `runInterruptible`: отмена корутины прерывает поток, библиотека убивает процесс
  * и отпускает поток, а мы для надёжности добиваем процесс по id. Распаковка Python занимает
- * секунды и делается при первом обращении ([ensureInitialized]), а не при старте приложения,
+ * секунды и делается при первом обращении ([ToolOwner]), а не при старте приложения,
  * чтобы не задерживать первый экран.
  *
  * Компонент:
@@ -61,20 +58,15 @@ class YoutubeDlClient(
     private val context: Context,
     private val files: DownloadFiles,
     private val config: DownloadConfig,
-    private val io: CoroutineDispatcher
+    private val io: CoroutineDispatcher,
+    scope: kotlinx.coroutines.CoroutineScope
 ) : VideoDownloader {
 
     private val log = LoggerFactory.getLogger(YoutubeDlClient::class.java)
-    private val initMutex = Mutex()
+    private val tools = ToolOwner(scope) { initialize() }
 
-    // Читается без замка в быстрой проверке, поэтому @Volatile: иначе другой поток
-    // мог бы увидеть true раньше, чем результат самой распаковки.
-    @Volatile
-    private var initialized = false
-
-    override suspend fun fetchInfo(url: String): RemoteVideoInfo {
+    override suspend fun fetchInfo(url: String): RemoteVideoInfo = tools.use {
         requireLooksLikeUrl(url)
-        ensureInitialized()
         val request = YoutubeDLRequest(url).apply {
             addOption("--no-playlist")                    // ссылка на ролик внутри плейлиста
             addOption("--ignore-config")                  // чужой yt-dlp.conf нам не указ
@@ -96,20 +88,20 @@ class YoutubeDlClient(
         }
         val title = info.title?.takeIf { it.isNotBlank() }
             ?: throw VideoNotFoundException("Ролик без названия")
-        return RemoteVideoInfo(title = title, durationSeconds = info.duration.takeIf { it > 0 })
+        RemoteVideoInfo(title = title, durationSeconds = info.duration.takeIf { it > 0 })
     }
 
     override suspend fun download(
-        id: UUID,
+        attempt: com.example.offlineplayer.data.Attempt,
         url: String,
         audioOnly: Boolean,
         onProgress: (Int) -> Unit
-    ): String {
+    ): String = tools.use {
+        val id = attempt.id
         requireLooksLikeUrl(url)
-        ensureInitialized()
         val request = YoutubeDLRequest(url).apply {
             addOption("-f", if (audioOnly) config.audioFormat else config.videoFormat)
-            addOption("-o", files.outputTemplate(id))
+            addOption("-o", files.outputTemplate(attempt))
             addOption("--continue")                      // докачка после паузы, а не с нуля
             addOption("--no-playlist")                   // ссылка на ролик внутри плейлиста
             addOption("--ignore-config")                 // чужой yt-dlp.conf нам не указ
@@ -140,11 +132,10 @@ class YoutubeDlClient(
             log.warn("yt-dlp failed on {}", id, e)
             throw DownloadFailedException(e.readableReason())
         }
-        return files.nameOf(id) ?: throw DownloadFailedException("Файл не появился в каталоге загрузок")
+        files.publish(attempt)
     }
 
-    override suspend fun updateTools() {
-        ensureInitialized()
+    override suspend fun updateTools() = tools.update {
         withContext(io) {
             try {
                 // Стабильный канал, а не ночной: обновление скачивает и запускает у нас чужой
@@ -152,6 +143,8 @@ class YoutubeDlClient(
                 // часто, чтобы поспевать за изменениями YouTube.
                 val status = YoutubeDL.getInstance().updateYoutubeDL(context, YoutubeDL.UpdateChannel.STABLE)
                 log.info("yt-dlp update: {}", status)
+            } catch (e: CancellationException) {
+                throw e
             } catch (e: YoutubeDLException) {
                 throw DownloadFailedException(e.readableReason())
             } catch (e: RuntimeException) {
@@ -182,21 +175,16 @@ class YoutubeDlClient(
      * введённый символ, а прерванная посреди распаковка оставила бы половину дерева файлов,
      * которую следующий запуск принял бы за готовую.
      */
-    private suspend fun ensureInitialized() {
-        if (initialized) return
-        initMutex.withLock {
-            if (initialized) return
-            withContext(NonCancellable + io) {
-                try {
-                    YoutubeDL.getInstance().init(context)
-                    FFmpeg.getInstance().init(context)
-                } catch (e: YoutubeDLException) {
-                    throw DownloadFailedException("Не удалось подготовить загрузчик: ${e.readableReason()}")
-                } catch (e: RuntimeException) {
-                    throw DownloadFailedException("Не удалось подготовить загрузчик: ${e.readableReason()}")
-                }
-            }
-            initialized = true
+    private suspend fun initialize() = withContext(io) {
+        try {
+            YoutubeDL.getInstance().init(context)
+            FFmpeg.getInstance().init(context)
+        } catch (e: YoutubeDLException) {
+            throw DownloadFailedException("Не удалось подготовить загрузчик: ${e.readableReason()}")
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: RuntimeException) {
+            throw DownloadFailedException("Не удалось подготовить загрузчик: ${e.readableReason()}")
         }
     }
 }

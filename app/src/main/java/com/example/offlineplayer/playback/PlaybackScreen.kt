@@ -25,6 +25,7 @@ import com.example.offlineplayer.media.MediaType
 import androidx.lifecycle.repeatOnLifecycle
 import com.example.offlineplayer.ui.list.formatDuration
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.first
 import java.io.IOException
 import java.util.UUID
 import java.util.concurrent.ExecutionException
@@ -44,12 +45,11 @@ fun PlaybackScreen(id: UUID, library: PlaybackLibrary, onBack: () -> Unit) {
     var source by remember(id) { mutableStateOf<PlaybackSource?>(null) }
     var error by remember(id) { mutableStateOf<String?>(null) }
     var controller by remember { mutableStateOf<MediaController?>(null) }
-    LaunchedEffect(id) {
-        try {
-            source = library.open(id)
-        } catch (e: IOException) {
-            error = e.localizedMessage ?: "Не удалось открыть файл"
-        }
+    LaunchedEffect(id, context) {
+        val request = library.requestOpen()
+        snapshotFlow { controller }.first { it != null }
+        try { source = library.open(id, request) }
+        catch (e: IOException) { error = e.localizedMessage ?: "Не удалось открыть файл" }
     }
     DisposableEffect(context) {
         val token = SessionToken(context, ComponentName(context, PlaybackService::class.java))
@@ -88,12 +88,12 @@ fun PlaybackScreen(id: UUID, library: PlaybackLibrary, onBack: () -> Unit) {
             player.addListener(listener)
             var opened = false
             fun open() {
-                if (opened) return
+                if (opened || !library.owns(current)) return
                 opened = true
                 if (player.currentMediaItem?.mediaId != id.toString() ||
-                    player.currentMediaItem?.mediaMetadata?.extras?.getString(PlaybackService.FILE_NAME) != current.file.name) {
+                    player.currentMediaItem?.mediaMetadata?.extras?.getString(PlaybackService.SESSION) != current.session.token) {
                     val metadata = MediaMetadata.Builder().setTitle(item.title)
-                        .setExtras(Bundle().apply { putString(PlaybackService.FILE_NAME, current.file.name) }).build()
+                         .setExtras(Bundle().apply { putString(PlaybackService.SESSION, current.session.token) }).build()
                     player.setMediaItem(MediaItem.Builder().setMediaId(id.toString())
                         .setUri(Uri.fromFile(current.file)).setMediaMetadata(metadata).build(),
                         item.position.progressSeconds * 1000L)
@@ -108,7 +108,7 @@ fun PlaybackScreen(id: UUID, library: PlaybackLibrary, onBack: () -> Unit) {
                 }
             }
             fun pauseVideo() {
-                if (video && player.currentMediaItem?.mediaId == id.toString()) player.pause()
+                if (video && library.owns(current) && player.currentMediaItem?.mediaId == id.toString()) player.pause()
             }
             val observer = LifecycleEventObserver { _, event ->
                 when (event) {

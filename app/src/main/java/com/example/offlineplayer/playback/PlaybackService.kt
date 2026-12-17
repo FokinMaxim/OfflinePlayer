@@ -18,7 +18,7 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
-import java.util.UUID
+import com.example.offlineplayer.data.PositionEvent
 
 /**
  * Компонент:
@@ -48,6 +48,7 @@ class PlaybackService : MediaSessionService() {
                 .setContentType(C.AUDIO_CONTENT_TYPE_MOVIE).build(), true)
             setHandleAudioBecomingNoisy(true)
         }
+        (application as OfflinePlayerApp).graph.playback.attach(player)
         player.addListener(object : Player.Listener {
             override fun onPlayerError(error: PlaybackException) {
                 // На некоторых устройствах аппаратный декодер принимает формат, но падает на кадре.
@@ -74,7 +75,7 @@ class PlaybackService : MediaSessionService() {
                     finishedId = null
                 } else if (reason == Player.DISCONTINUITY_REASON_SEEK) {
                     finishedId = null
-                    checkpoint()
+                    checkpoint(PositionEvent.Seek)
                 }
             }
         })
@@ -89,21 +90,21 @@ class PlaybackService : MediaSessionService() {
         scope.launch(CoroutineName("playback-checkpoints")) {
             while (true) {
                 delay(CHECKPOINT_INTERVAL_MS)
-                if (player.isPlaying) checkpoint()
+                if (player.isPlaying) checkpoint(PositionEvent.Tick)
             }
         }
     }
 
-    private fun checkpoint() {
+    private fun checkpoint(kind: PositionEvent = PositionEvent.Pause) {
         if (player.playbackState == Player.STATE_ENDED) finishedId = player.currentMediaItem?.mediaId
-        save(player.currentMediaItem, player.currentPosition, player.duration.takeIf { it > 0 }?.div(1000)?.toInt())
+        save(player.currentMediaItem, player.currentPosition, player.duration.takeIf { it > 0 }?.div(1000)?.toInt(), kind)
     }
 
-    private fun save(item: MediaItem?, millis: Long, duration: Int?) {
+    private fun save(item: MediaItem?, millis: Long, duration: Int?, kind: PositionEvent = PositionEvent.Switch) {
         val id = item?.mediaId ?: return
-        val file = item.mediaMetadata.extras?.getString(FILE_NAME) ?: return
-        val seconds = if (finishedId == id) 0 else (millis.coerceAtLeast(0) / 1000).toInt()
-        (application as OfflinePlayerApp).graph.playback.save(UUID.fromString(id), file, seconds, duration)
+        val token = item.mediaMetadata.extras?.getString(SESSION) ?: return
+        (application as OfflinePlayerApp).graph.playback.save(token, millis, duration,
+            if (finishedId == id) PositionEvent.Ended else kind)
     }
 
     override fun onGetSession(controllerInfo: MediaSession.ControllerInfo): MediaSession = session
@@ -111,6 +112,7 @@ class PlaybackService : MediaSessionService() {
     override fun onDestroy() {
         checkpoint()
         scope.cancel()
+        (application as OfflinePlayerApp).graph.playback.attach(null)
         session.release()
         player.release()
         super.onDestroy()
@@ -118,6 +120,6 @@ class PlaybackService : MediaSessionService() {
 
     companion object {
         private const val CHECKPOINT_INTERVAL_MS = 5_000L
-        const val FILE_NAME = "localFileName"
+        const val SESSION = "session"
     }
 }

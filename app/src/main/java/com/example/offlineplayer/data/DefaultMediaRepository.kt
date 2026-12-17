@@ -1,206 +1,408 @@
 package com.example.offlineplayer.data
 
-import com.example.offlineplayer.media.DownloadStatus
-import com.example.offlineplayer.media.MediaCache
-import com.example.offlineplayer.media.SavedMedia
+import com.example.offlineplayer.media.*
 import com.example.offlineplayer.network.MediaApi
-import com.example.offlineplayer.network.OutdatedRevisionException
-import kotlinx.coroutines.CoroutineName
-import kotlinx.coroutines.CoroutineScope
+import com.example.offlineplayer.state.*
+import kotlinx.coroutines.*
 import kotlinx.coroutines.channels.Channel
-import kotlinx.coroutines.flow.Flow
-import kotlinx.coroutines.flow.receiveAsFlow
-import kotlinx.coroutines.launch
-import kotlinx.coroutines.sync.Mutex
-import kotlinx.coroutines.sync.withLock
-import org.slf4j.LoggerFactory
+import kotlinx.coroutines.flow.*
+import org.json.JSONArray
+import org.json.JSONObject
 import java.io.IOException
 import java.time.Instant
 import java.util.UUID
 
-/** Сколько раз пробовать синхронизацию, если ревизия устаревает между GET и PATCH. */
-private const val MAX_SYNC_ATTEMPTS = 3
-
 /**
- * Репозиторий поверх кэша и сервера.
- *
- * Своей копии списка репозиторий не держит: источник правды — кэш, он же и рассылает новую
- * выдачу подписчикам после каждой записи. Поэтому подписчики никогда не видят того, чего нет
- * на диске. [writeMutex] остался ради [localVersion] и ради того, чтобы «прочитать-изменить-
- * записать» в [updateDownload] не разъехалось с одновременной правкой.
- *
- * Синхронизация (PATCH, «верим серверу»). PATCH удаляет на сервере всё, чего нет в запросе,
- * поэтому запрос собирается из свежего списка сервера:
- * 1. GET — что сейчас на сервере (и его ревизия);
- * 2. отправляем свои записи + записи сервера, которых у нас нет и которые мы не удаляли
- *    ([pendingDeletions]): их добавили на другом устройстве, или это объекты другого приложения;
- * 3. сервер сливает версии по времени изменения, его ответом заменяется кэш.
- * Если между GET и PATCH данные изменили с другого устройства (устаревшая ревизия) —
- * цикл повторяется с новыми данными.
- *
- * Синхронизации идут строго по одной ([syncMutex]). Пока шёл запрос, пользователь мог
- * что-то поменять — тогда ответ сервера устарел, его не применяем: правка уже запросила
- * следующую синхронизацию, она и отправит свежий список.
- *
- * После [save] и [delete] синхронизация запускается в [syncScope] — области уровня приложения,
- * а не экрана: редактор закрывается сразу после записи на диск, а отправка на сервер
- * переживает его закрытие.
- *
- * Компонент:
- * - Вход: вызовы [MediaRepository].
- * - Выход: [observeLibrary], [syncErrors]; запросы через [api]; [IOException] от диска или сети.
- * - Конфигурация: нет.
- * - Зависимости: [cache], [api], [deviceIdStore], [pendingDeletions], [clock], [syncScope].
+ * Компонент. Вход — намерения UI, ответы загрузчика, плеера и сети.
+ * Выход — квитанции локальной фиксации, Flow Room и состояния фоновой работы.
+ * Конфигурация — ёмкость и окно Undo. Зависимости — кэш, часы, транспорт и область приложения.
  */
 class DefaultMediaRepository(
     private val cache: MediaCache,
-    private val api: MediaApi,
-    private val deviceIdStore: DeviceIdStore,
-    private val pendingDeletions: PendingDeletions,
+    api: MediaApi,
+    deviceIdStore: DeviceIdStore,
+    pendingDeletions: PendingDeletions,
     private val clock: () -> Instant,
-    private val syncScope: CoroutineScope
+    private val syncScope: CoroutineScope,
+    capacity: Int = 64,
+    private val undoMillis: Long = 5000,
+    private val files: com.example.offlineplayer.download.DownloadFiles? = null
 ) : MediaRepository {
+    private val queue = CommandQueue(syncScope, capacity)
+    private val errors = Channel<IOException>(Channel.UNLIMITED)
+    override val syncErrors = errors.receiveAsFlow()
+    private val pending = MutableStateFlow<List<Operation>>(emptyList())
+    override val work = pending.asStateFlow()
+    private val sync = LibrarySync(cache, queue, api, deviceIdStore, pendingDeletions, clock,
+        syncScope, ::publish) { errors.trySend(it) }
+    override val syncState = sync.state.asStateFlow()
+    private val timers = mutableMapOf<String, Long>()
+    private val retry = mutableMapOf<String, Operation>()
+    private var playing: Session? = null
+    private var lastNumber = 0L
+    private var ended = false
 
-    private val log = LoggerFactory.getLogger(DefaultMediaRepository::class.java)
-
-    private val writeMutex = Mutex()
-    private val syncMutex = Mutex()
-
-    // Растёт при каждой локальной правке; трогается только под [writeMutex].
-    private var localVersion = 0L
-
-    private val _syncErrors = Channel<IOException>(Channel.BUFFERED)
-    override val syncErrors: Flow<IOException> = _syncErrors.receiveAsFlow()
-
-    override fun observeLibrary(): Flow<List<SavedMedia>> = cache.observeAll()
-
-    override suspend fun getMedia(id: UUID): SavedMedia? = cache.get(id)
-
-    override suspend fun save(media: SavedMedia) {
-        changeLocally {
-            // Время правки ставит репозиторий: по нему сервер решит, чья версия новее.
-            val previous = cache.get(media.id)
-            // Пока редактор был открыт, фоновый плеер мог сохранить новую позицию.
-            val position = previous?.takeIf { it.url == media.url }?.position ?: media.position
-            cache.put(media.copy(position = position, changedAt = nextChangeTime(previous)))
-            pendingDeletions.remove(setOf(media.id.toString()))     // «Отменить» после удаления
-        }
-        requestSync()
+    init {
+        queue.offer {
+            val rows = cache.transaction {
+                val rows = cache.loadAll()
+                for (item in rows.filter { it.downloadStatus == DownloadStatus.Downloading }) {
+                    val op = cache.operation("download:${item.id}")
+                    cache.put(item.copy(downloadStatus = DownloadStatus.Queued))
+                    if (op != null && files != null) cache.record(op.copy(status = "recover"))
+                    else cache.forget("download:${item.id}")
+                }
+                rows
+            }
+            publish()
+            rows.filter { it.downloadStatus == DownloadStatus.Completed }.forEach(::verify)
+            files?.let { storage ->
+                for (op in pending.value.filter { it.status == "recover" }) {
+                    syncScope.launch(CoroutineName("recover-file")) {
+                        try {
+                            val name = storage.published(op.attempt())
+                            finish(op.attempt(), if (name == null) DownloadStatus.Queued else DownloadStatus.Completed, name)
+                        } catch (e: IOException) { errors.trySend(e) }
+                    }
+                }
+            }
+        }.invokeOnCompletion { if (it is IOException) errors.trySend(it) }
     }
 
-    /**
-     * Сервер сравнивает время в целых секундах, и при равенстве побеждает его версия.
-     * Две правки за одну секунду дали бы одинаковое время — и вторая проиграла бы первой,
-     * уже отправленной. Поэтому новое время всегда хотя бы на секунду позже предыдущего.
-     */
-    private fun nextChangeTime(previous: SavedMedia?): Instant {
-        val now = clock()
-        val previousSecond = previous?.changedAt?.epochSecond ?: return now
-        return maxOf(now, Instant.ofEpochSecond(previousSecond + 1))
-    }
-
-    override suspend fun updateDownload(id: UUID, status: DownloadStatus, localFileName: String?) {
-        writeMutex.withLock {
-            val media = cache.get(id) ?: return@withLock
-            cache.put(media.copy(downloadStatus = status, localFileName = localFileName))
-            // localVersion не трогаем: ответ сервера эти поля не перетирает (applyServerList
-            // подставляет местные), и отбрасывать из-за смены статуса целую синхронизацию незачем.
-        }
-    }
-
-    /** Записываем позицию в Room; на сервер она уйдёт при очередной обычной синхронизации. */
-    override suspend fun checkpoint(id: UUID, fileName: String, seconds: Int, duration: Int?) {
-        writeMutex.withLock {
-            val current = cache.get(id) ?: return
-            if (current.localFileName != fileName) return
-            val position = current.position.copy(progressSeconds = seconds, durationSeconds = duration ?: current.position.durationSeconds)
-            if (position == current.position) return
-            cache.put(current.copy(position = position, changedAt = nextChangeTime(current)))
-        }
-    }
-
-    override suspend fun delete(id: UUID) {
-        changeLocally {
-            cache.delete(id)
-            pendingDeletions.add(id.toString())
-        }
-        requestSync()
-    }
-
-    override suspend fun refreshFromBackend() = sync()
-
-    /** Локальная правка кэша: под замком и со счётчиком, по которому синхронизация поймёт гонку. */
-    private suspend fun changeLocally(change: suspend () -> Unit) {
-        writeMutex.withLock {
-            change()
-            localVersion++
-        }
-    }
-
-    /** Синхронизация в фоне; ошибка — в [syncErrors]. Отмена не ловится и не считается ошибкой. */
-    private fun requestSync() {
-        syncScope.launch(CoroutineName("sync-library")) {
+    private fun verify(item: SavedMedia) {
+        val storage = files ?: return
+        syncScope.launch(CoroutineName("verify-file")) {
             try {
-                sync()
+                if (item.localFileName != null && storage.readable(item.localFileName)) return@launch
+                queue.send {
+                    change(false) {
+                        val current = cache.get(item.id) ?: return@change
+                        if (current.generation == item.generation && current.localFileName == item.localFileName &&
+                            current.downloadStatus == DownloadStatus.Completed) {
+                            cache.put(current.copy(downloadStatus = DownloadStatus.Failed, localFileName = null))
+                            errors.trySend(MissingFile())
+                        }
+                    }
+                }
+            } catch (e: IOException) { errors.trySend(e) }
+        }
+    }
+
+    override fun observeLibrary() = cache.observeAll()
+    override suspend fun getMedia(id: UUID) = queue.send { cache.get(id) }
+
+    override fun submit(intent: Intent): Deferred<Unit> {
+        val accepted = clock().toEpochMilli()
+        if (intent != Intent.Refresh) return queue.offer { execute(intent, accepted) }
+        val result = CompletableDeferred<Unit>()
+        queue.offer {
+            sync.request(true).invokeOnCompletion { cause ->
+                if (cause == null) result.complete(Unit) else result.completeExceptionally(cause)
+            }
+        }.invokeOnCompletion { if (it != null) result.completeExceptionally(it) }
+        return result
+    }
+
+    override suspend fun refreshFromBackend() {
+        queue.send { sync.request(true) }.await()
+    }
+
+    override suspend fun save(media: SavedMedia) = queue.send {
+        change {
+            val current = cache.get(media.id)
+            if (current == null && (media.localVersion != 0L || cache.operation("create:${media.id}") != null ||
+                    cache.pending().any { it.uid == media.id.toString() })) throw Conflict()
+            val next = current?.let { EditFields(it, media).apply(it) } ?: media
+            write(current, next)
+        }
+    }
+
+    override suspend fun delete(id: UUID) = queue.send {
+        execute(Intent.Delete(id, UUID.randomUUID().toString()), clock().toEpochMilli())
+    }
+
+    private suspend fun execute(intent: Intent, accepted: Long) {
+        when (intent) {
+            is Intent.Create -> change {
+                val key = "create:${intent.item.id}"
+                if (cache.operation(key) != null) return@change
+                if (cache.get(intent.item.id) != null || cache.pending().any { it.uid == intent.item.id.toString() })
+                    throw Conflict()
+                write(null, intent.item)
+            }
+            is Intent.Edit -> change {
+                if (cache.operation(intent.token) != null) return@change
+                val current = cache.get(intent.fields.id) ?: throw Conflict("Запись удалена")
+                write(current, intent.fields.apply(current))
+                cache.record(Operation(intent.token, "done", cache.version()))
+            }
+            is Intent.Delete -> deletion(DeleteAction.DeleteRequested(intent.id, intent.token), intent.token)
+            is Intent.Restore -> deletion(DeleteAction.UndoRequested(intent.token, accepted), intent.token)
+            is Intent.Expire -> deletion(DeleteAction.UndoExpired(intent.token, accepted), intent.token)
+            is Intent.Resolve -> change { resolve(intent) }
+            is Intent.Start -> change(false) {
+                val a = intent.attempt
+                val item = cache.get(a.id) ?: return@change
+                val receipt = "attempt:${a.token}"
+                if (cache.operation(receipt) != null) return@change
+                if (item.generation != a.generation || item.downloadStatus == DownloadStatus.Completed ||
+                    cache.operation("download:${a.id}") != null) return@change
+                cache.schedule(item, a.token)
+                cache.record(Operation(receipt, "done", cache.version()))
+            }
+            is Intent.Pause -> change(false) {
+                val a = intent.attempt
+                if (cache.operation("download:${a.id}")?.attempt() == a) {
+                    cache.forget("download:${a.id}")
+                    cache.get(a.id)?.let { cache.put(it.copy(downloadStatus = DownloadStatus.Queued)) }
+                }
+            }
+            Intent.Refresh -> error("Обновление имеет отдельную квитанцию")
+        }
+    }
+
+    private suspend fun write(current: SavedMedia?, value: SavedMedia) {
+        val number = cache.nextVersion()
+        val replaced = current != null && !current.sameSource(value)
+        val stamp = current?.changedAt?.epochSecond?.let { maxOf(clock(), Instant.ofEpochSecond(it + 1)) } ?: clock()
+        val item = value.copy(changedAt = stamp, localVersion = number).let {
+            if (replaced) it.copy(generation = number, position = Position(), positionVersion = 0,
+                downloadStatus = DownloadStatus.Queued, localFileName = null)
+            else if (current == null) it.copy(generation = number) else it
+        }
+        if (current == null) cache.record(Operation("create:${item.id}", "done", number))
+        if (replaced) cache.retire(current, number)
+        cache.put(item)
+        if ((current == null || replaced) && item.downloadStatus != DownloadStatus.Completed)
+            cache.schedule(item, UUID.randomUUID().toString())
+        val key = "dirty:${item.id}"
+        val status = if (replaced || cache.operation(key)?.status in setOf("source", "sourceConflict")) "source" else "dirty"
+        cache.record(Operation(key, status, number, item.id.toString()))
+    }
+
+    private suspend fun change(send: Boolean = true, block: suspend () -> Unit) {
+        cache.transaction(block)
+        publish()
+        if (send) sync.request(false)
+    }
+
+    private suspend fun deletion(action: DeleteAction, token: String) {
+        var step: Deletion = Deletion.Idle
+        val result = try {
+            cache.transaction {
+                val active = retry[token] ?: cache.operation(token)
+                if (active != null && action is DeleteAction.DeleteRequested) return@transaction null
+                val initial = active?.takeIf { it.status == "offer" }?.let { Deletion.Available(it) } ?: Deletion.Idle
+                step = reduceDeletion(initial, action)
+                when (val stage = step) {
+                    is Deletion.Deleting -> {
+                        val item = cache.get(stage.id) ?: throw Conflict("Запись уже удалена")
+                        val number = cache.nextVersion()
+                        // Undo должен вернуть и защиту ещё не подтверждённой замены источника.
+                        val sourcePending = cache.operation("dirty:${item.id}")?.status in setOf("source", "sourceConflict")
+                        val snapshot = item.json.put("positionVersion", item.positionVersion)
+                            .put("sourcePending", sourcePending).toString()
+                        val offer = Operation(token, "offer", number, item.id.toString(), item.generation,
+                            clock().toEpochMilli() + undoMillis, snapshot)
+                        cache.delete(item.id)
+                        cache.forget("download:${item.id}")
+                        cache.forget("dirty:${item.id}")
+                        cache.record(offer)
+                        DeleteAction.DeleteCommitted(offer)
+                    }
+                    is Deletion.Restoring -> {
+                        val item = stage.offer.snapshot()
+                        if (cache.get(item.id) != null) throw Conflict()
+                        val number = cache.nextVersion()
+                        cache.put(item.copy(localVersion = number,
+                            changedAt = maxOf(clock(), item.changedAt.plusSeconds(1))))
+                        cache.record(stage.offer.copy(status = "done", payload = "restored"))
+                        val status = if (JSONObject(stage.offer.payload.orEmpty()).optBoolean("sourcePending"))
+                            "source" else "dirty"
+                        cache.record(Operation("dirty:${item.id}", status, number, item.id.toString()))
+                        DeleteAction.RestoreCommitted
+                    }
+                    is Deletion.Finalizing -> {
+                        cache.retire(stage.offer.snapshot(), cache.nextVersion())
+                        cache.record(stage.offer.copy(status = "delete", payload = null))
+                        DeleteAction.Finalized
+                    }
+                    Deletion.Idle, is Deletion.Available -> {
+                        if (action is DeleteAction.UndoRequested && active?.payload != "restored")
+                            throw Conflict("Срок отмены истёк")
+                        return@transaction null
+                    }
+                }
+            }
+        } catch (e: IOException) {
+            val stage = step
+            if (stage is Deletion.Restoring) {
+                val renewed = stage.offer.copy(deadline = clock().toEpochMilli() + undoMillis)
+                retry[token] = renewed
+                try { cache.transaction { cache.record(renewed) } } catch (_: IOException) { /* повтор остаётся в памяти */ }
+                transition(stage, DeleteAction.RestoreFailed(renewed))
+            } else if (stage is Deletion.Deleting) transition(stage, DeleteAction.DeleteFailed)
+            throw e
+        }
+        if (result == null) return
+        val stage = step
+        retry.remove(token)
+        transition(stage, result)
+        if (stage is Deletion.Restoring) cache.get(stage.offer.id)?.takeIf { it.downloadStatus == DownloadStatus.Completed }?.let(::verify)
+        if (result !is DeleteAction.DeleteCommitted) sync.request(false)
+    }
+
+    private suspend fun transition(stage: Deletion, action: DeleteAction) {
+        val next = reduceDeletion(stage, action)
+        if (next is Deletion.Available) scheduleExpiry(next.offer)
+        publish()
+    }
+
+    private fun Operation.snapshot(): SavedMedia {
+        val json = JSONObject(requireNotNull(payload))
+        val item = SavedMedia.parse(json) ?: throw IOException("Не удалось восстановить запись")
+        return item.copy(generation = generation, positionVersion = json.optLong("positionVersion"),
+            downloadStatus = if (item.downloadStatus == DownloadStatus.Downloading) DownloadStatus.Queued else item.downloadStatus)
+    }
+
+    private suspend fun publish() {
+        val ops = cache.pending().map { retry[it.token] ?: it }
+        playing?.let { session ->
+            if (ops.any { it.uid == session.id.toString() && it.generation == session.generation &&
+                    (it.status == "offer" || it.status == "clean") }) playing = null
+        }
+        pending.value = ops
+        ops.filter { it.status == "offer" }.forEach(::scheduleExpiry)
+        timers.keys.retainAll(ops.map { it.token }.toSet())
+    }
+
+    private fun scheduleExpiry(op: Operation) {
+        if (timers.put(op.token, op.deadline) == op.deadline) return
+        syncScope.launch(CoroutineName("undo-${op.token}")) {
+            delay((op.deadline - clock().toEpochMilli()).coerceAtLeast(0))
+            try {
+                queue.send { execute(Intent.Expire(op.token), maxOf(clock().toEpochMilli(), op.deadline)) }
             } catch (e: IOException) {
-                log.warn("background sync failed", e)
-                _syncErrors.send(e)
+                errors.trySend(e)
             }
         }
     }
 
-    private suspend fun sync() = syncMutex.withLock {
-        for (attempt in 1..MAX_SYNC_ATTEMPTS) {
-            try {
-                syncOnce()
-                return@withLock
-            } catch (e: OutdatedRevisionException) {
-                // Между GET и PATCH данные изменили с другого устройства: собираем запрос заново.
-                if (attempt == MAX_SYNC_ATTEMPTS) throw e
-                log.info("sync: revision outdated, attempt {} of {}", attempt + 1, MAX_SYNC_ATTEMPTS)
+    private suspend fun resolve(intent: Intent.Resolve) {
+        val op = cache.operation(intent.token) ?: return
+        if (op.status == "legacyJson") {
+            if (intent.keep) for (item in JSONArray(op.payload).parseSavedMediaList()) {
+                if (cache.get(item.id) == null && cache.pending().none { it.uid == item.id.toString() })
+                    cache.put(item.copy(localVersion = cache.nextVersion()))
+            }
+            cache.record(Operation("json", "marker", 0))
+        } else if (op.status == "sourceConflict") {
+            val item = cache.get(op.id) ?: return
+            val remote = op.payload?.let { SavedMedia.parse(JSONObject(it)) }
+            val version = cache.nextVersion()
+            if (intent.keep) {
+                val stamp = maxOf(clock(), item.changedAt.plusSeconds(1),
+                    remote?.changedAt?.plusSeconds(1) ?: Instant.EPOCH)
+                cache.put(item.copy(localVersion = version, changedAt = stamp))
+                cache.record(op.copy(status = "source", version = version, payload = null))
+            } else {
+                cache.retire(item, version)
+                if (remote == null) cache.delete(op.id)
+                else cache.put(remote.copy(generation = version, localVersion = version, position = Position()))
+                cache.forget(op.token)
+            }
+        } else if (op.status == "conflict") {
+            if (!intent.keep) {
+                cache.get(op.id)?.let { cache.retire(it, cache.nextVersion()) }
+                cache.delete(op.id)
+            }
+            cache.record(op.copy(status = if (intent.keep) "done" else "delete", version = cache.nextVersion()))
+        }
+    }
+
+    override suspend fun begin(attempt: Attempt) = queue.send {
+        val item = cache.transaction {
+            val key = "download:${attempt.id}"
+            val op = cache.operation(key) ?: return@transaction null
+            val media = cache.get(attempt.id) ?: return@transaction null
+            if (op.attempt() != attempt || media.generation != attempt.generation || op.status != "waiting")
+                return@transaction null
+            cache.record(op.copy(status = "running"))
+            media.copy(downloadStatus = DownloadStatus.Downloading).also { cache.put(it) }
+        }
+        publish()
+        item
+    }
+
+    override suspend fun finish(attempt: Attempt, status: DownloadStatus, file: String?) = queue.send {
+        change(false) {
+            val op = cache.operation("download:${attempt.id}")
+            val item = cache.get(attempt.id)
+            if (item != null && item.generation == attempt.generation && op?.attempt() == attempt) {
+                cache.put(item.copy(downloadStatus = status, localFileName = file))
+                cache.forget(op.token)
+            } else if (file != null && item?.localFileName != file && !reservedByUndo(file)) {
+                cache.record(Operation("file:$file", "orphan", cache.nextVersion(), attempt.id.toString(),
+                    attempt.generation, payload = file))
             }
         }
     }
 
-    /** GET → собрать полный набор → PATCH → применить ответ. Вызывать под [syncMutex]. */
-    private suspend fun syncOnce() {
-        val remote = api.fetchAll()
-        val deleted = pendingDeletions.all()
-        val (snapshot, snapshotVersion) = writeMutex.withLock { cache.loadAll() to localVersion }
-        val deviceId = deviceIdStore.get()
-
-        val localIds = snapshot.mapTo(HashSet()) { it.id.toString() }
-        val keptFromServer = remote.filter { it.id !in localIds && it.id !in deleted }
-        val result = api.sync(snapshot.map { it.toStorageObject(deviceId) } + keptFromServer)
-
-        pendingDeletions.remove(deleted)                                         // сервер их удалил
-        applyServerList(result.mapNotNull { it.toSavedMediaOrNull() }, snapshot.associateBy { it.id }, snapshotVersion)
+    private suspend fun reservedByUndo(name: String) = cache.pending().any {
+        it.status == "offer" && it.snapshot().localFileName == name
     }
 
-    /** «Верим серверу»: заменяет кэш его списком, если с момента отправки не было локальных правок. */
-    private suspend fun applyServerList(remote: List<SavedMedia>, sent: Map<UUID, SavedMedia>, snapshotVersion: Long) {
-        writeMutex.withLock {
-            if (localVersion != snapshotVersion) {
-                log.info("sync: local changes during request, result skipped")
-                return
-            }
-            val localById = cache.loadAll().associateBy { it.id }
-            // Статус загрузки и скачанный файл — свойства этого телефона: на сервер они не уходят,
-            // и ответ сервера их не знает. Сохраняем свои, иначе синхронизация «забудет» файл.
-            val merged = remote.map { media ->
-                localById[media.id]?.let {
-                    // Сохранение позиции во время PATCH не отменяет обновления других карточек.
-                    val moved = it.url == media.url && it.position != sent[it.id]?.position
-                    media.copy(
-                        downloadStatus = it.downloadStatus,
-                        localFileName = it.localFileName,
-                        position = if (moved) it.position else media.position,
-                        changedAt = if (moved) maxOf(it.changedAt, media.changedAt.plusSeconds(1)) else media.changedAt
-                    )
-                } ?: media
-            }
-            cache.saveAll(merged)
-            log.info("sync: {} records after merge", merged.size)
+    override suspend fun canRemove(task: Operation) = queue.send {
+        cache.transaction {
+            val name = task.payload
+            task.status in setOf("clean", "orphan") && cache.operation(task.token) == task &&
+                (name == null || (!reservedByUndo(name) && cache.loadAll().none { it.localFileName == name }))
+        }
+    }
+
+    override suspend fun cleaned(task: Operation) = queue.send {
+        change(false) { if (cache.operation(task.token) == task) cache.forget(task.token) }
+    }
+
+    override suspend fun updateDownload(id: UUID, status: DownloadStatus, localFileName: String?) = queue.send {
+        change(false) {
+            val item = cache.get(id) ?: return@change
+            if (cache.operation("download:$id") == null)
+                cache.put(item.copy(downloadStatus = status, localFileName = localFileName))
+        }
+    }
+
+    override suspend fun open(session: Session) = queue.send {
+        val item = cache.get(session.id) ?: throw IOException("Запись удалена из медиатеки")
+        if (item.generation != session.generation || item.localFileName != session.file ||
+            item.downloadStatus != DownloadStatus.Completed) throw IOException("Скачанный файл недоступен")
+        if (playing != session) {
+            playing = session
+            lastNumber = 0L
+            ended = false
+        }
+        item
+    }
+
+    override suspend fun checkpoint(event: Checkpoint) = queue.send {
+        val s = event.session
+        if (playing == s && !ended && event.number > lastNumber) {
+            storePosition(s.id, s.file, if (event.ended) 0 else event.seconds, event.duration, s.generation)
+            lastNumber = event.number
+            ended = event.ended
+        }
+    }
+
+    override suspend fun checkpoint(id: UUID, fileName: String, seconds: Int, duration: Int?) = queue.send {
+        storePosition(id, fileName, seconds, duration, null)
+    }
+
+    private suspend fun storePosition(id: UUID, file: String, seconds: Int, duration: Int?, generation: Long?) {
+        cache.transaction {
+            val item = cache.get(id) ?: return@transaction
+            if (item.localFileName != file || generation != null && generation != item.generation) return@transaction
+            val position = Position(seconds, duration ?: item.position.durationSeconds)
+            if (position != item.position) cache.put(item.copy(position = position, positionVersion = cache.nextVersion()))
         }
     }
 }

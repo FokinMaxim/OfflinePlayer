@@ -1,6 +1,6 @@
 package com.example.offlineplayer.download
 
-import java.util.UUID
+import com.example.offlineplayer.data.Attempt
 
 /** Что известно о ролике по ссылке ещё до скачивания. */
 data class RemoteVideoInfo(
@@ -32,12 +32,12 @@ interface VideoDownloader {
      * ещё не запущен, останавливать было бы нечего, и нажатие паузы пропало бы впустую.
      * Реализация обязана довести отмену до своего процесса.
      *
-     * [id] — идентификатор записи, по нему же строится имя файла.
+     * [attempt] — UUID, поколение источника и идентификатор попытки.
      * [audioOnly] — скачивать только звук (подкасты и музыка).
      * [onProgress] зовётся с процентами 0..100 **с чужого потока**, поэтому принимающая сторона
      * обязана быть потокобезопасной.
      */
-    suspend fun download(id: UUID, url: String, audioOnly: Boolean, onProgress: (Int) -> Unit): String
+    suspend fun download(attempt: Attempt, url: String, audioOnly: Boolean, onProgress: (Int) -> Unit): String
 
     /**
      * Обновить встроенный инструмент скачивания. YouTube меняет свои форматы, и версия,

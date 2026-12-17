@@ -1,277 +1,195 @@
 package com.example.offlineplayer.download
 
-import com.example.offlineplayer.data.MediaRepository
-import com.example.offlineplayer.media.DownloadStatus
-import com.example.offlineplayer.media.SavedMedia
-import kotlinx.coroutines.CancellationException
-import kotlinx.coroutines.CoroutineName
-import kotlinx.coroutines.CoroutineScope
-import kotlinx.coroutines.CoroutineStart
-import kotlinx.coroutines.Job
-import kotlinx.coroutines.NonCancellable
-import kotlinx.coroutines.flow.MutableStateFlow
-import kotlinx.coroutines.flow.SharingStarted
-import kotlinx.coroutines.flow.StateFlow
-import kotlinx.coroutines.flow.asStateFlow
-import kotlinx.coroutines.flow.combine
-import kotlinx.coroutines.flow.filter
-import kotlinx.coroutines.flow.first
-import kotlinx.coroutines.flow.mapNotNull
-import kotlinx.coroutines.flow.stateIn
-import kotlinx.coroutines.flow.update
-import kotlinx.coroutines.launch
-import kotlinx.coroutines.withContext
+import com.example.offlineplayer.data.*
+import com.example.offlineplayer.media.*
+import kotlinx.coroutines.*
+import kotlinx.coroutines.flow.*
 import org.slf4j.LoggerFactory
 import java.io.IOException
 import java.util.UUID
 
-/** Что качается прямо сейчас. Нужно уведомлению, чтобы не ходить за названием в медиатеку. */
 data class ActiveDownload(val id: UUID, val title: String, val percent: Int)
+enum class Protection { Idle, Starting, Foreground, Denied, TimedOut }
 
 /**
- * Очередь загрузок: строго по одной за раз.
- *
- * Очередь — [MutableStateFlow] со списком заявок, а не Channel: из канала элемент не вынуть,
- * а пауза — это именно удаление из очереди. Заявка ([Request]) сравнивается по ссылке, потому что
- * «поставил на паузу и сразу нажал снова» — это новая заявка на ту же запись, и завершение старой
- * не должно её снять.
- *
- * Пауза — отмена корутины загрузки, а не отдельная команда загрузчику: пока процесс yt-dlp ещё
- * не запущен (идёт распаковка Python, чтение карточки), останавливать было бы нечего, и нажатие
- * пропало бы впустую, а ролик докачался бы вопреки пользователю.
- *
- * Рабочий цикл живёт в [scope] уровня приложения: загрузка переживает закрытие экрана, с которого
- * её запустили. Методы зовут с главного потока, там же работает цикл, поэтому [running] меняется
- * без гонок.
- *
- * Статус пишется в репозиторий и потому переживает перезапуск; проценты живут только в [progress] —
- * их сотни на одну загрузку, на диск такое писать нельзя. Поэтому при старте все записи в статусе
- * [DownloadStatus.Downloading] переводятся в [DownloadStatus.Queued]: процесс yt-dlp не пережил
- * смерть приложения. Сами они не возобновляются — нажмёт пользователь.
- *
- * Компонент:
- * - Вход: [toggle], [enqueue], [stop], [removeFile].
- * - Выход: [progress], [active]; статусы и имена файлов — через [repository].
- * - Конфигурация: нет.
- * - Зависимости: [repository], [downloader], [files], [scope], [onWork].
+ * Компонент. Вход — устойчивые заявки Room и команды списка. Выход — события конкретной попытки.
+ * Конфигурация — один процесс. Зависимости — репозиторий, загрузчик, файлы и служба.
+ * collectLatest дожидается остановки старого процесса до запуска следующего.
  */
 class MediaDownloads(
     private val repository: MediaRepository,
     private val downloader: VideoDownloader,
     private val files: DownloadFiles,
     private val scope: CoroutineScope,
-    /**
-     * Появилась работа: наверху это запуск foreground service, чтобы нас не усыпили.
-     * Отпускает себя сервис сам, по [busy] — иначе остановка снаружи может прийти раньше,
-     * чем он успеет показать уведомление, и система убьёт приложение за это.
-     */
-    private val onWork: () -> Unit
+    private val onWork: () -> Unit,
+    private val requireForeground: Boolean = false,
+    private val release: suspend (UUID, Long) -> Unit = { _, _ -> }
 ) {
-
     private val log = LoggerFactory.getLogger(MediaDownloads::class.java)
-
-    /** Заявка на загрузку. Сравнивается по ссылке — см. KDoc класса. */
-    private class Request(val id: UUID)
-
-    /** Корутина текущей загрузки: по ней её и останавливают. */
-    private class Running(val id: UUID, val job: Job)
-
-    private val queue = MutableStateFlow<List<Request>>(emptyList())
-
+    private val desired = mutableMapOf<UUID, Pair<String, Attempt?>>()
+    private val requests = repository.work.map { tasks ->
+        tasks.filter { it.status == "waiting" || it.status == "running" }.map { it.attempt() }
+    }.distinctUntilChanged()
+    private val running = MutableStateFlow<Attempt?>(null)
     private val _progress = MutableStateFlow<Map<UUID, Int>>(emptyMap())
-
-    /** Проценты по id — только для той записи, что качается сейчас. */
-    val progress: StateFlow<Map<UUID, Int>> = _progress.asStateFlow()
-
+    val progress = _progress.asStateFlow()
     private val _active = MutableStateFlow<ActiveDownload?>(null)
-    val active: StateFlow<ActiveDownload?> = _active.asStateFlow()
-
-    private val running = MutableStateFlow<Running?>(null)
-    private var toolsUpdated = false
-
-    /**
-     * Есть ли работа. Загрузка, которую уже отменили, ещё числится здесь, пока разматывается:
-     * ей нужно дописать статус и отпустить файлы, и делать это без защиты сервиса не стоит.
-     */
-    val busy: StateFlow<Boolean> = combine(queue, running) { requests, current ->
-        requests.isNotEmpty() || current != null
-    }.stateIn(scope, SharingStarted.Eagerly, false)
+    val active = _active.asStateFlow()
+    private var updated = false
+    private val service = MutableStateFlow(Protection.Idle)
+    private val refused = MutableStateFlow<Set<Attempt>>(emptySet())
+    val protection = service.asStateFlow()
+    private val messages = kotlinx.coroutines.channels.Channel<String>(kotlinx.coroutines.channels.Channel.UNLIMITED)
+    val errors = messages.receiveAsFlow()
+    val busy = combine(requests, running) { list, active -> list.isNotEmpty() || active != null }
+        .stateIn(scope, SharingStarted.Eagerly, false)
 
     init {
-        scope.launch(CoroutineName("download-queue")) { work() }
-        scope.launch(CoroutineName("download-service")) { askForServiceWhenBusy() }
-    }
-
-    /** Одно нажатие кнопки статуса в списке. Что делать — решает текущий статус записи. */
-    fun toggle(media: SavedMedia) {
-        // Запись уже в работе — нажатие значит «останови», даже если новый статус до списка
-        // ещё не доехал: между началом загрузки и записью статуса есть зазор.
-        if (running.value?.id == media.id) {
-            stop(media.id)
-            return
-        }
-        when (media.downloadStatus) {
-            DownloadStatus.Downloading -> stop(media.id)
-            DownloadStatus.Queued -> enqueue(media)
-            DownloadStatus.Failed -> enqueue(media)
-            DownloadStatus.Completed -> log.info("{} is already downloaded", media.id)
-        }
-    }
-
-    /** Поставить запись в очередь. Пока та же запись в очереди, повторный вызов ничего не меняет. */
-    fun enqueue(media: SavedMedia) {
-        queue.update { requests ->
-            if (requests.any { it.id == media.id }) requests else requests + Request(media.id)
-        }
-    }
-
-    /** Остановить загрузку и убрать запись из очереди. Недокачанное остаётся для докачки. */
-    fun stop(id: UUID) {
-        queue.update { requests -> requests.filterNot { it.id == id } }
-        running.value?.takeIf { it.id == id }?.job?.cancel()
-    }
-
-    /** Остановить всё разом: у сервиса кончилось выделенное системой время. */
-    fun stopAll() {
-        queue.value = emptyList()
-        running.value?.job?.cancel()
-    }
-
-    /** Удалить скачанный файл записи: её саму удаляют из медиатеки. */
-    suspend fun removeFile(id: UUID) {
-        stop(id)
-        // Пока yt-dlp не отпустил файлы, удалять нечего: он допишет их следом за нами.
-        running.value?.takeIf { it.id == id }?.job?.join()
-        try {
-            files.delete(id)
-        } catch (e: IOException) {
-            // shortcut: файл остаётся на диске, если удалить не вышло или карточку удалили
-            // на другом устройстве. Подмести всё лишнее — когда появится экран скачанного.
-            log.warn("cannot delete the file of {}", id, e)
-        }
-    }
-
-    /** Просим сервис при появлении работы. Отпускает он себя сам, когда [busy] станет false. */
-    private suspend fun askForServiceWhenBusy() {
-        // StateFlow сам не повторяет одно и то же значение, поэтому каждый true — это переход.
-        busy.filter { it }.collect { onWork() }
-    }
-
-    private suspend fun work() {
-        restoreInterrupted()
-        while (true) {
-            val request = queue.mapNotNull { it.firstOrNull() }.first()
-            // LAZY: корутина не начнётся, пока её нельзя будет остановить через [running].
-            val job = scope.launch(
-                context = CoroutineName("download-${request.id}"),
-                start = CoroutineStart.LAZY
-            ) { runDownload(request.id) }
-            running.value = Running(request.id, job)
-            job.join()
-            running.value = null
-            // Снимаем только свою заявку: пока качали, пользователь мог поставить новую.
-            queue.update { requests -> requests.filterNot { it === request } }
-            _progress.update { it - request.id }
-            _active.value = null
-        }
-    }
-
-    private suspend fun runDownload(id: UUID) {
-        val media = readMedia(id) ?: return                     // карточку успели удалить
-        _active.value = ActiveDownload(id, media.title, 0)
-        try {
-            // Статус ставим до обновления инструмента: оно ходит в сеть и длится, а пользователь
-            // всё это время должен видеть «качается» и иметь возможность нажать паузу.
-            setStatus(id, DownloadStatus.Downloading, media.localFileName)
-            updateToolsOnce()
-            downloadOne(media)
-        } catch (e: CancellationException) {
-            // Пауза: корутина уже отменена, поэтому статус пишем вне отмены, иначе он не дойдёт.
-            log.info("download of {} stopped", id)
-            withContext(NonCancellable) { setStatus(id, DownloadStatus.Queued, media.localFileName) }
-            throw e
-        } catch (e: DownloadCanceledException) {
-            log.info("download of {} was canceled by the tool", id)
-            setStatus(id, DownloadStatus.Queued, media.localFileName)
-        } catch (e: IOException) {
-            log.warn("download of {} failed", id, e)
-            setStatus(id, DownloadStatus.Failed, media.localFileName)
-        } catch (e: Exception) {
-            // Загрузчик запускает чужой процесс и может бросить что угодно. Падать должна
-            // загрузка, а не очередь: иначе рабочий цикл умрёт молча, а приложение — с грохотом.
-            log.error("download of {} crashed", id, e)
-            withContext(NonCancellable) { setStatus(id, DownloadStatus.Failed, media.localFileName) }
-        }
-    }
-
-    private suspend fun downloadOne(media: SavedMedia) {
-        val fileName = downloader.download(
-            id = media.id,
-            url = media.url.toString(),
-            audioOnly = media.isOnlyAudio,
-            onProgress = { percent -> publishProgress(media.id, media.title, percent) }
-        )
-        log.info("downloaded {} as {}", media.id, fileName)
-        setStatus(media.id, DownloadStatus.Completed, fileName)
-    }
-
-    /** Карточка нужна до начала работы: из неё берутся ссылка, название и имя старого файла. */
-    private suspend fun readMedia(id: UUID): SavedMedia? = try {
-        repository.getMedia(id)
-    } catch (e: IOException) {
-        log.warn("cannot read {} before downloading", id, e)
-        null
-    }
-
-    /**
-     * Обновить yt-dlp перед первой загрузкой: YouTube ломает старые версии за недели, а менять
-     * инструмент под уже работающим процессом нельзя. Делается один раз за запуск приложения —
-     * отметка ставится до вызова, чтобы не дёргать сеть снова после неудачи. Отмена — не неудача:
-     * обновление просто не состоялось, и следующая загрузка попробует снова.
-     */
-    private suspend fun updateToolsOnce() {
-        if (toolsUpdated) return
-        toolsUpdated = true
-        try {
-            downloader.updateTools()
-        } catch (e: CancellationException) {
-            toolsUpdated = false
-            throw e
-        } catch (e: Exception) {
-            // Не беда: качаем встроенной версией, пока она справляется.
-            log.warn("cannot update the downloader", e)
-        }
-    }
-
-    /** Зовётся с потока загрузчика, поэтому меняет только потокобезопасные [MutableStateFlow]. */
-    private fun publishProgress(id: UUID, title: String, percent: Int) {
-        _progress.update { it + (id to percent) }
-        // Запоздавший отчёт уже завершённой загрузки не должен воскрешать её в уведомлении.
-        _active.update { current -> if (current?.id == id) ActiveDownload(id, title, percent) else current }
-    }
-
-    /** Статус должен пережить перезапуск, поэтому идёт в репозиторий; отказ диска — только в лог. */
-    private suspend fun setStatus(id: UUID, status: DownloadStatus, fileName: String?) {
-        try {
-            repository.updateDownload(id, status, fileName)
-        } catch (e: IOException) {
-            log.warn("cannot store status {} of {}", status, id, e)
-        }
-    }
-
-    private suspend fun restoreInterrupted() {
-        try {
-            repository.observeLibrary().first()
-                .filter { it.downloadStatus == DownloadStatus.Downloading }
-                .forEach { media ->
-                    log.info("download of {} did not survive the restart", media.id)
-                    setStatus(media.id, DownloadStatus.Queued, media.localFileName)
+        scope.launch(CoroutineName("download-worker")) {
+            combine(requests, protection, refused) { list, state, rejected ->
+                if (state == Protection.Foreground) list.firstOrNull { it !in rejected } else null
+            }.distinctUntilChanged().collectLatest { a ->
+                if (a == null) return@collectLatest
+                running.value = a
+                try {
+                    run(a)
+                } finally {
+                    running.value = null
+                    _active.value = null
+                    _progress.value = emptyMap()
                 }
+            }
+        }
+        scope.launch(CoroutineName("download-service")) {
+            // Если B пришла, пока отказанные заявки A ещё снимаются в Room, busy
+            // может остаться true. Для B всё равно нужно новое подтверждение службы.
+            combine(busy, requests, running, refused) { active, list, attempt, rejected ->
+                if (active && (list.any { it !in rejected } || (attempt != null && attempt !in rejected)))
+                    rejected else null
+            }.distinctUntilChanged().collectLatest { demand ->
+                if (demand == null) {
+                    if (service.value == Protection.Foreground || service.value == Protection.Starting)
+                        service.value = Protection.Idle
+                    return@collectLatest
+                }
+                service.value = Protection.Starting
+                try {
+                    onWork()
+                    if (!requireForeground) foreground()
+                    if (withTimeoutOrNull(10_000) { protection.first { it != Protection.Starting } } == null)
+                        timedOut()
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: RuntimeException) {
+                    log.warn("Запуск службы отклонён", e)
+                    denied()
+                }
+            }
+        }
+        scope.launch(CoroutineName("file-removal")) {
+            repository.work.collect { tasks ->
+                for (task in tasks.filter { it.status == "clean" || it.status == "orphan" }) {
+                    try {
+                        running.first { it?.id != task.id || it.generation != task.generation }
+                        if (!repository.canRemove(task)) continue
+                        if (task.status == "clean") release(task.id, task.generation)
+                        files.delete(task.payload, task.id, task.generation, task.status == "clean")
+                        repository.cleaned(task)
+                    } catch (e: IOException) {
+                        log.warn("Не удалось удалить файл, повтор при следующем запуске", e)
+                    }
+                }
+            }
+        }
+    }
+
+    private fun requested(id: UUID): Attempt? {
+        desired[id]?.let { return it.second }
+        return repository.work.value.firstOrNull { it.token == "download:$id" }?.attempt()
+    }
+
+    fun toggle(media: SavedMedia) {
+        if (requested(media.id) != null) stop(media.id) else enqueue(media)
+    }
+
+    fun enqueue(media: SavedMedia) {
+        if (media.downloadStatus == DownloadStatus.Completed || requested(media.id) != null) return
+        val attempt = Attempt(media.id, media.generation, UUID.randomUUID().toString())
+        dispatch(attempt, true)
+    }
+
+    fun stop(id: UUID) { requested(id)?.let { dispatch(it, false) } }
+
+    fun stopAll() {
+        (repository.work.value.filter { it.status in listOf("waiting","running") }.map { it.id } +
+            desired.keys).distinct().forEach(::stop)
+    }
+
+    fun foreground() {
+        service.compareAndSet(Protection.Starting, Protection.Foreground)
+    }
+
+    fun denied() = suspendQueue(Protection.Denied)
+    fun timedOut() = suspendQueue(Protection.TimedOut)
+
+    private fun suspendQueue(reason: Protection) {
+        service.value = reason
+        messages.trySend("Служба загрузки недоступна. Возобновите скачивание вручную")
+        val attempts = repository.work.value.filter { it.status == "running" || it.status == "waiting" }
+        refused.value = attempts.map { it.attempt() }.toSet()
+        scope.launch(CoroutineName("stop-unprotected-downloads")) {
+            for (op in attempts) {
+                try { repository.finish(op.attempt(), DownloadStatus.Queued, null) }
+                catch (e: IOException) { log.warn("Не удалось приостановить загрузку", e) }
+            }
+        }
+    }
+
+    private fun dispatch(attempt: Attempt, start: Boolean) {
+        val key = UUID.randomUUID().toString()
+        desired[attempt.id] = key to attempt.takeIf { start }
+        val receipt = repository.submit(if (start) Intent.Start(attempt) else Intent.Pause(attempt))
+        scope.launch(CoroutineName("download-receipt")) {
+            try { receipt.await() }
+            catch (e: IOException) { messages.trySend(e.message ?: "Заявка не принята") }
+            finally { if (desired[attempt.id]?.first == key) desired.remove(attempt.id) }
+        }
+    }
+
+    private fun current(a: Attempt) = running.value == a && service.value == Protection.Foreground &&
+        repository.work.value.any { it.status == "running" && it.attempt() == a }
+
+    private suspend fun run(a: Attempt) {
+        var file: String? = null
+        var status = DownloadStatus.Queued
+        try {
+            val item = repository.begin(a) ?: return
+            _active.value = ActiveDownload(item.id, item.title, 0)
+            if (!updated) {
+                try { downloader.updateTools() }
+                catch (e: CancellationException) { throw e }
+                catch (e: Exception) { log.warn("Обновление утилиты недоступно", e) }
+                updated = true
+            }
+            file = downloader.download(a, item.url.toString(), item.isOnlyAudio) { percent ->
+                if (current(a)) {
+                    _active.update { if (current(a)) ActiveDownload(a.id, item.title, percent) else it }
+                    _progress.update { if (current(a)) mapOf(a.id to percent) else it }
+                }
+            }
+            status = DownloadStatus.Completed
         } catch (e: CancellationException) {
             throw e
+        } catch (_: DownloadCanceledException) {
+            status = DownloadStatus.Queued
         } catch (e: Exception) {
-            // Что бы ни случилось с кэшем, очередь должна начать работать.
-            log.warn("cannot read the library at start", e)
+            status = DownloadStatus.Failed
+            log.warn("Загрузка не удалась", e)
+        } finally {
+            withContext(NonCancellable) {
+                try { repository.finish(a, status, file) }
+                catch (e: IOException) { log.warn("Задание останется в Room до перезапуска", e) }
+            }
         }
     }
 }

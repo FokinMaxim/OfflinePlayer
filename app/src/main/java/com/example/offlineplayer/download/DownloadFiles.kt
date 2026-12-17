@@ -1,5 +1,6 @@
 package com.example.offlineplayer.download
 
+import com.example.offlineplayer.data.Attempt
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.withContext
 import java.io.File
@@ -7,75 +8,53 @@ import java.io.IOException
 import java.util.UUID
 
 /**
- * Каталог скачанных роликов.
- *
- * Имя файла начинается с id записи: расширение заранее неизвестно (его выбирает yt-dlp по
- * формату), а искать потом надо по id. Поэтому имя файла нигде не придумывается вручную —
- * его сообщает [nameOf] после загрузки.
- *
- * Компонент:
- * - Вход: suspend-вызовы [outputTemplate], [nameOf], [delete] и синхронный [resolve].
- * - Выход: пути и имена файлов; [IOException], если каталог не создаётся.
- * - Конфигурация: нет (каталог задаётся при сборке графа).
- * - Зависимости: [directory], [io] — диспетчер для работы с диском.
+ * Компонент. Вход — поколение и попытка. Выход — проверенный локальный файл.
+ * Зависимости — каталог и IO. Докачка только в рамках поколения, публикация уникальна.
  */
-class DownloadFiles(
-    private val directory: File,
-    private val io: CoroutineDispatcher
-) {
+class DownloadFiles(private val directory: File, private val io: CoroutineDispatcher) {
+    private fun prefix(id: UUID, generation: Long) = "partial-$id-$generation."
 
-    /** Шаблон `-o` для yt-dlp: расширение он подставит сам. Заодно создаёт каталог. */
-    suspend fun outputTemplate(id: UUID): String = withContext(io) {
-        if (!directory.isDirectory && !directory.mkdirs()) {
-            throw IOException("Не удалось создать каталог загрузок: $directory")
-        }
-        File(directory, "$id.%(ext)s").absolutePath
+    suspend fun outputTemplate(attempt: Attempt): String = withContext(io) {
+        if (!directory.isDirectory && !directory.mkdirs()) throw IOException("Не удалось создать каталог")
+        resolve(prefix(attempt.id, attempt.generation) + "%(ext)s").absolutePath
     }
 
-    /**
-     * Имя скачанного файла записи или null, если готового файла ещё нет.
-     *
-     * Рядом с результатом yt-dlp оставляет куски (`<id>.mp4.part`), отдельные дорожки
-     * (`<id>.f137.mp4`) и временные файлы склейки (`<id>.temp.mp4`) — их легко принять за
-     * результат и сохранить в карточку беззвучное видео. Поэтому результат опознаётся строго:
-     * ровно одно расширение после id и больше ни одной точки.
-     */
-    suspend fun nameOf(id: UUID): String? = withContext(io) {
-        filesOf(id).map { it.name }.firstOrNull { name ->
-            val extension = name.removePrefix("$id.")
-            extension.isNotEmpty() && '.' !in extension
-        }
+    suspend fun publish(attempt: Attempt): String = withContext(io) {
+        val base = prefix(attempt.id, attempt.generation)
+        val file = directory.listFiles().orEmpty().singleOrNull {
+            it.name.startsWith(base) && it.name.removePrefix(base).matches(Regex("[a-zA-Z0-9]+")) &&
+                it.isFile && it.canRead() && it.length() > 0
+        } ?: throw IOException("Нет готового файла")
+        val name = "${attempt.id}-${attempt.generation}-${attempt.token}.${file.extension}"
+        val target = resolve(name)
+        if (target.exists() || !file.renameTo(target)) throw IOException("Не удалось опубликовать файл")
+        name
     }
 
-    /**
-     * Удаляет и готовый файл записи, и остатки незавершённой загрузки. Пробует все файлы,
-     * а не до первой осечки: иначе один занятый файл оставил бы остальные на диске навсегда.
-     */
-    suspend fun delete(id: UUID) {
-        withContext(io) {
-            val leftovers = filesOf(id).filterNot { it.delete() }.map { it.name }
-            if (leftovers.isNotEmpty()) {
-                throw IOException("Не удалось удалить: ${leftovers.joinToString()}")
-            }
-        }
+    suspend fun readable(name: String) = withContext(io) {
+        resolve(name).let { it.isFile && it.canRead() && it.length() > 0 }
     }
 
-    /**
-     * Полный путь к файлу по имени из [com.example.offlineplayer.media.SavedMedia.localFileName].
-     *
-     * Имя приходит из карточки, то есть в конечном счёте из файла медиатеки, который можно
-     * подменить. Поэтому результат обязан лежать именно в каталоге загрузок: иначе «имя»
-     * вида `../../databases/x` увело бы нас в чужие файлы.
-     */
+    suspend fun published(attempt: Attempt): String? = withContext(io) {
+        val base = "${attempt.id}-${attempt.generation}-${attempt.token}."
+        directory.listFiles().orEmpty().singleOrNull {
+            it.name.startsWith(base) && it.isFile && it.length() > 0 && it.canRead()
+        }?.name
+    }
+
+    suspend fun delete(name: String?, id: UUID, generation: Long, partials: Boolean) = withContext(io) {
+        fun remove(file: File) {
+            if (file.exists() && !file.delete()) throw IOException("Не удалось удалить ${file.name}")
+        }
+        if (name != null) remove(resolve(name))
+        if (partials) directory.listFiles().orEmpty()
+            .filter { it.name.startsWith(prefix(id, generation)) }.forEach(::remove)
+    }
+
     fun resolve(name: String): File {
         val file = File(directory, name)
-        if (file.canonicalFile.parentFile != directory.canonicalFile) {
-            throw IOException("Имя файла ведёт за пределы каталога загрузок: $name")
-        }
+        if (name != file.name || file.canonicalFile.parentFile != directory.canonicalFile)
+            throw IOException("Недопустимое имя файла")
         return file
     }
-
-    // Имя всегда начинается с id, но "<id>." отсекает чужой файл, который начинается так же.
-    private fun filesOf(id: UUID): List<File> =
-        directory.listFiles().orEmpty().filter { it.name.startsWith("$id.") }
 }

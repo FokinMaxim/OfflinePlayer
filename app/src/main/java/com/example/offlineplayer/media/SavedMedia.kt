@@ -43,7 +43,11 @@ data class SavedMedia(
     // Цветовая метка/категория, выставляется пользователем на экране редактирования.
     val tagColor: Color = Color.White,
     // Дедлайн-аналог: дата, до которой хочется посмотреть/прослушать. Не путать с downloadedAt.
-    val watchByEpochMillis: Long? = null
+    val watchByEpochMillis: Long? = null,
+    // Обе версии локальные. В JSON протокола их нет.
+    val localVersion: Long = 0,
+    val generation: Long = 1,
+    val positionVersion: Long = 0
 ) {
     init {
         require(title.isNotBlank()) { "title must not be blank" }

@@ -18,6 +18,18 @@ import kotlinx.coroutines.flow.Flow
  */
 @Dao
 interface MediaDao {
+    @Query("SELECT * FROM operations WHERE token=:token")
+    suspend fun operation(token: String): com.example.offlineplayer.media.Operation?
+
+    @Query("SELECT * FROM operations WHERE status NOT IN ('done','counter','marker') ORDER BY version")
+    suspend fun pending(): List<com.example.offlineplayer.media.Operation>
+
+    @Upsert
+    suspend fun record(op: com.example.offlineplayer.media.Operation)
+
+    @Query("DELETE FROM operations WHERE token=:token")
+    suspend fun forget(token: String)
+
 
     @Query("SELECT * FROM media")
     fun observeAll(): Flow<List<MediaEntity>>

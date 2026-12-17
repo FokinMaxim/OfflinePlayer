@@ -158,7 +158,7 @@ class LibraryViewModelTest {
     }
 
     @Test
-    fun `closing the screen cancels the refresh without an error`() = runTest {
+    fun `closing the screen detaches from refresh without an error`() = runTest {
         val repository = FakeMediaRepository().apply { refreshDelays = listOf(5_000) }
         val store = ViewModelStore()
         val factory = viewModelFactory { initializer { viewModel(repository) } }
@@ -169,7 +169,7 @@ class LibraryViewModelTest {
         store.clear()                                      // экран закрыт насовсем → onCleared
         advanceUntilIdle()
 
-        assertEquals(1, repository.cancelledRefreshes)
+        assertEquals(0, repository.cancelledRefreshes)
         assertTrue(events.isEmpty())                       // отмена не превратилась в «ошибку»
     }
 
@@ -180,15 +180,15 @@ class LibraryViewModelTest {
         advanceUntilIdle()
 
         vm.onAction(LibraryAction.DeleteClicked(a.id))
-        assertEquals(listOf(b), vm.state.value.items)      // строка уехала сразу, до репозитория
+        assertNull(vm.state.value.offer)
         advanceUntilIdle()
         assertEquals(listOf(b), repository.items.value)
-        assertEquals(a, vm.state.value.lastDeleted)
+        assertEquals(a.id, vm.state.value.offer?.id)
 
-        vm.onAction(LibraryAction.UndoDeleteClicked(a))
+        vm.onAction(LibraryAction.UndoDeleteClicked(requireNotNull(vm.state.value.offer).token))
         advanceUntilIdle()
         assertEquals(listOf(b, a), vm.state.value.items)
-        assertNull(vm.state.value.lastDeleted)
+        assertNull(vm.state.value.offer)
     }
 
     @Test
@@ -224,7 +224,7 @@ class LibraryViewModelTest {
     }
 
     @Test
-    fun `the file is deleted only when the undo offer is gone`() = runTest {
+    fun `losing the snackbar never deletes the file`() = runTest {
         val repository = FakeMediaRepository(listOf(a))
         val vm = viewModel(repository)
         advanceUntilIdle()
@@ -234,9 +234,9 @@ class LibraryViewModelTest {
         advanceUntilIdle()
         assertTrue("отмена вернёт карточку — файл ещё нужен", file.exists())
 
-        vm.onAction(LibraryAction.UndoOfferDismissed(a))
+        repository.work.value = repository.work.value.filterNot { it.uid == a.id.toString() }
         advanceUntilIdle()
-        assertFalse(file.exists())
+        assertTrue(file.exists())
     }
 
     @Test
@@ -261,7 +261,7 @@ class LibraryViewModelTest {
         val repository = DefaultMediaRepository(
             cache = FakeMediaCache(),
             api = FakeMediaApi(),
-            deviceIdStore = DeviceIdStore(idFile, mainRule.dispatcher),
+            deviceIdStore = DeviceIdStore(idFile, mainRule.dispatcher, backgroundScope),
             pendingDeletions = PendingDeletions(deletionsFile, mainRule.dispatcher),
             clock = { Instant.ofEpochSecond(1_700_000_000) },
             syncScope = backgroundScope
@@ -271,8 +271,7 @@ class LibraryViewModelTest {
         val editor = MediaEditViewModel(
             mediaId = null,
             repository = repository,
-            downloader = downloader,
-            downloads = queue
+            downloader = downloader
         )
         advanceUntilIdle()
 
@@ -290,11 +289,11 @@ class LibraryViewModelTest {
         vm.onAction(LibraryAction.DeleteClicked(video.id))
         advanceUntilIdle()
         repository.failSave = true
-        vm.onAction(LibraryAction.UndoDeleteClicked(video))
+        vm.onAction(LibraryAction.UndoDeleteClicked(requireNotNull(vm.state.value.offer).token))
         advanceUntilIdle()
         assertTrue(repository.items.value.isEmpty())
         assertTrue(vm.state.value.items.isEmpty())
-        assertTrue(vm.state.value.lastDeleted != null)
+        assertTrue(vm.state.value.offer != null)
     }
 
     @Test fun `4 failed delete never offers undo`() = runTest {
@@ -304,16 +303,29 @@ class LibraryViewModelTest {
         vm.onAction(LibraryAction.DeleteClicked(a.id))
         advanceUntilIdle()
         assertEquals(listOf(a), vm.state.value.items)
-        assertTrue(vm.state.value.lastDeleted == null)
+        assertTrue(vm.state.value.offer == null)
     }
 
     @Test fun `9 dismissal for A cannot consume B`() = runTest {
-        val vm = viewModel(FakeMediaRepository(listOf(a,b)))
+        val repository = FakeMediaRepository(listOf(a,b))
+        val vm = viewModel(repository)
         advanceUntilIdle()
         vm.onAction(LibraryAction.DeleteClicked(a.id))
         vm.onAction(LibraryAction.DeleteClicked(b.id))
         advanceUntilIdle()
-        vm.onAction(LibraryAction.UndoOfferDismissed(a))
-        assertEquals(b, vm.state.value.lastDeleted)
+        repository.work.value = repository.work.value.filterNot { it.uid == a.id.toString() }
+        advanceUntilIdle()
+        assertEquals(b.id, vm.state.value.offer?.id)
+    }
+    @Test fun `21 failed subscription resumes and sees subsequent writes`() = runTest {
+        val repository = FakeMediaRepository(listOf(a)).apply { failSubscription = true }
+        val vm = viewModel(repository)
+        val events = eventsOf(vm)
+        advanceUntilIdle()
+        assertEquals(listOf(a), vm.state.value.items)
+        repository.save(b)
+        advanceUntilIdle()
+        assertEquals(listOf(b, a), vm.state.value.items)
+        assertEquals(1, events.size)
     }
 }

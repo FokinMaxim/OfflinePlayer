@@ -48,6 +48,7 @@ class MediaDownloadsTest {
 
     private fun TestScope.downloads(repository: FakeMediaRepository): MediaDownloads {
         val scope = CoroutineScope(StandardTestDispatcher(testScheduler) + Job())
+        repository.scope = scope
         workerScope = scope
         return MediaDownloads(
             repository = repository,
@@ -262,7 +263,9 @@ class MediaDownloadsTest {
 
         downloads.enqueue(a)
         advanceUntilIdle()
-        downloads.removeFile(a.id)
+        downloads.stop(a.id)
+        advanceUntilIdle()
+        DownloadFiles(directory, StandardTestDispatcher(testScheduler)).delete(file.name, a.id, 1, true)
 
         assertEquals(listOf(a.id), downloader.canceledIds)                       // сначала остановили
         assertFalse(file.exists())
@@ -288,13 +291,18 @@ class MediaDownloadsTest {
     fun `download interrupted by a restart waits for the user`() = runTest {
         // Процесс yt-dlp не пережил смерть приложения, а статус в кэше остался «качается».
         val interrupted = media("a").copy(downloadStatus = DownloadStatus.Downloading)
-        val repository = FakeMediaRepository(listOf(interrupted))
-
-        downloads(repository)
-        advanceUntilIdle()
-
-        assertEquals(DownloadStatus.Queued, repository.stored(interrupted).downloadStatus)
-        assertTrue(downloader.startedIds.isEmpty())                              // сама не возобновляется
+        val cache = com.example.offlineplayer.testing.FakeMediaCache(listOf(interrupted))
+        val io = StandardTestDispatcher(testScheduler)
+        val repository = com.example.offlineplayer.data.DefaultMediaRepository(
+            cache, com.example.offlineplayer.testing.FakeMediaApi(),
+            com.example.offlineplayer.data.DeviceIdStore(File(directory, "device"), io, backgroundScope),
+            com.example.offlineplayer.data.PendingDeletions(File(directory, "pending"), io),
+            { java.time.Instant.EPOCH }, backgroundScope
+        )
+        MediaDownloads(repository, downloader, DownloadFiles(directory, io), backgroundScope, {})
+        testScheduler.runCurrent()
+        assertEquals(DownloadStatus.Queued, repository.getMedia(interrupted.id)?.downloadStatus)
+        assertTrue(downloader.startedIds.isEmpty())
     }
 
     @Test
@@ -397,5 +405,60 @@ class MediaDownloadsTest {
         downloader.finish(a.id, "a.mp4")
         advanceUntilIdle()
         assertEquals(listOf(a.id), downloader.startedIds)
+    }
+    @Test fun `20 new request while denial drains old work obtains its own service`() = runTest {
+        val a = media("a")
+        val b = media("b")
+        val repo = FakeMediaRepository(listOf(a,b))
+        val scope = CoroutineScope(StandardTestDispatcher(testScheduler) + Job())
+        workerScope = scope
+        repo.scope = scope
+        val downloads = MediaDownloads(repo, downloader, DownloadFiles(directory, StandardTestDispatcher(testScheduler)),
+            scope, { serviceRequests++ }, requireForeground = true)
+        downloads.enqueue(a)
+        testScheduler.runCurrent()
+        downloads.denied()
+        downloads.enqueue(b)
+        testScheduler.runCurrent()
+        assertEquals(2, serviceRequests)
+        downloads.foreground()
+        testScheduler.runCurrent()
+        assertEquals(listOf(b.id), downloader.startedIds)
+    }
+
+    @Test fun `20 delayed foreground denial timeout and subsequent start`() = runTest {
+        val a = media("a")
+        val b = media("b")
+        val repo = FakeMediaRepository(listOf(a,b))
+        val scope = CoroutineScope(StandardTestDispatcher(testScheduler) + Job())
+        workerScope = scope
+        repo.scope = scope
+        val downloads = MediaDownloads(repo, downloader, DownloadFiles(directory, StandardTestDispatcher(testScheduler)),
+            scope, { serviceRequests++ }, requireForeground = true)
+        downloads.enqueue(a)
+        testScheduler.runCurrent()
+        assertEquals(Protection.Starting, downloads.protection.value)
+        assertTrue(downloader.startedIds.isEmpty())
+        downloads.denied()
+        testScheduler.runCurrent()
+        assertFalse(downloads.busy.value)
+        downloads.enqueue(a)
+        advanceUntilIdle()
+        assertEquals(Protection.TimedOut, downloads.protection.value)
+        assertFalse(downloads.busy.value)
+        downloads.enqueue(a)
+        testScheduler.runCurrent()
+        downloads.foreground()
+        testScheduler.runCurrent()
+        downloader.finish(a.id, "a.mp4")
+        downloads.enqueue(b)
+        testScheduler.runCurrent()
+        if (downloads.protection.value == Protection.Starting) downloads.foreground()
+        testScheduler.runCurrent()
+        assertEquals(listOf(a.id, b.id), downloader.startedIds)
+        downloads.timedOut()
+        advanceUntilIdle()
+        assertFalse(downloads.busy.value)
+        assertTrue(b.id in downloader.canceledIds)
     }
 }

@@ -1,50 +1,30 @@
 package com.example.offlineplayer.data.db
 
-import com.example.offlineplayer.media.parseSavedMediaList
-import kotlinx.coroutines.CoroutineDispatcher
-import kotlinx.coroutines.withContext
+import com.example.offlineplayer.media.*
+import androidx.room.withTransaction
+import kotlinx.coroutines.*
 import org.json.JSONArray
-import org.slf4j.LoggerFactory
 import java.io.File
 import java.io.IOException
 
-private val log = LoggerFactory.getLogger("JsonLibraryImport")
-
-/**
- * Разовый перенос медиатеки из файла `saved_media.json` в базу: до этого модуля записи хранились
- * там, и обновление приложения не должно стереть то, что пользователь завёл сам.
- *
- * Зовётся только когда база пуста (см. [RoomMediaCache]). Файл убирается лишь после того, как
- * записи легли в базу: пока перенос не удался, он остаётся единственной копией медиатеки.
- * Поэтому ошибка чтения уходит наверх ([IOException]) — перенос повторится позже, а не
- * обернётся молчаливой потерей данных.
- *
- * Отсутствующий или битый файл — не ошибка: переносить нечего.
- */
-suspend fun importJsonLibrary(file: File, dao: MediaDao, io: CoroutineDispatcher) {
-    val text = withContext(io) { if (file.exists()) file.readText() else null } ?: return
-    val array = runCatching { JSONArray(text) }.getOrNull()
-    if (array == null) {
-        // Файл оставляем: вдруг его ещё можно разобрать руками.
-        log.error("import: {} is not valid JSON, the file is kept", file.name)
-        return
+/** Импорт и маркер составляют одну транзакцию. Старый файл после обновления v1 неоднозначен. */
+internal suspend fun importJsonLibrary(file: File, db: MediaDatabase, io: CoroutineDispatcher) {
+    val dao = db.mediaDao()
+    if (dao.operation("json") != null) return
+    val text = withContext(io) {
+        try { if (file.exists()) file.readText() else null } catch (_: IOException) { return@withContext null }
     }
-    val items = array.parseSavedMediaList()
-    dao.upsertAll(items.map { it.toEntity() })
-    log.info("import: {} records moved to the database", items.size)
-    withContext(io) { retireFile(file) }
-}
-
-/**
- * Файл больше не нужен. Если удалить не вышло, опустошаем его: иначе пользователь, удаливший
- * всю медиатеку, при следующем запуске получил бы её обратно — база-то снова пуста.
- */
-private fun retireFile(file: File) {
-    if (file.delete()) return
-    log.warn("import: cannot delete {}, emptying it instead", file.name)
-    try {
-        file.writeText("[]")
-    } catch (e: IOException) {
-        log.error("import: cannot empty {} either", file.name, e)
+    val items = text?.let { runCatching { JSONArray(it).parseSavedMediaList() }.getOrNull() }
+    val ambiguous = items != null && (dao.operation("v1") != null || dao.count() != 0)
+    if (ambiguous) withContext(io) {
+        val backup = File(file.parentFile, file.name + ".bak")
+        if (!backup.exists()) file.copyTo(backup)
     }
+    db.withTransaction {
+        if (dao.operation("json") != null) return@withTransaction
+        if (!ambiguous && items != null) dao.upsertAll(items.map { it.toEntity() })
+        dao.record(Operation("json", if (ambiguous) "legacyJson" else "marker", 0,
+            payload = if (ambiguous) text else null))
+    }
+    if (items != null && !ambiguous) withContext(io) { file.delete() }
 }

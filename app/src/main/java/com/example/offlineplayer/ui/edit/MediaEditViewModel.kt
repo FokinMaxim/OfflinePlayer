@@ -2,25 +2,20 @@ package com.example.offlineplayer.ui.edit
 
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
-import com.example.offlineplayer.data.MediaRepository
-import com.example.offlineplayer.download.MediaDownloads
+import com.example.offlineplayer.data.*
 import com.example.offlineplayer.download.VideoDownloader
 import com.example.offlineplayer.download.VideoNotFoundException
-import com.example.offlineplayer.media.DownloadStatus
-import com.example.offlineplayer.media.Position
 import com.example.offlineplayer.media.SavedMedia
 import com.example.offlineplayer.media.toMediaUriOrNull
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineName
 import kotlinx.coroutines.ExperimentalCoroutinesApi
-import kotlinx.coroutines.FlowPreview
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
-import kotlinx.coroutines.flow.debounce
-import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.filterNotNull
 import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.flow
@@ -76,26 +71,26 @@ sealed interface MediaEditEvent {
  * соседнего экрана: так редактор не зависит от того, успел ли загрузиться список.
  *
  * Экран закрывается только по событию [MediaEditEvent.Saved], то есть после того, как
- * [MediaRepository.save] закончился. Закрой мы его сразу, `viewModelScope` отменился бы
- * вместе с ViewModel и мог прервать сохранение на полпути.
+ * завершена транзакция Room. При уходе с экрана отменяется только ожидание квитанции.
  *
  * Компонент:
  * - Вход: [mediaId] (из маршрута); вызовы [save] и [onUrlChanged].
  * - Выход: [state]; [events] — «сохранено» и ошибки.
  * - Конфигурация: задержка проверки ссылки.
- * - Зависимости: [repository], [downloader], [downloads].
+ * - Зависимости: [repository], [downloader].
  */
 class MediaEditViewModel(
     mediaId: UUID?,
     private val repository: MediaRepository,
-    private val downloader: VideoDownloader,
-    private val downloads: MediaDownloads
+    private val downloader: VideoDownloader
 ) : ViewModel() {
 
     private val log = LoggerFactory.getLogger(MediaEditViewModel::class.java)
 
     /** Последнее, что набрали в поле ссылки. null — пользователь ещё ничего не вводил. */
-    private val typedUrl = MutableStateFlow<String?>(null)
+    private val typedUrl = MutableStateFlow<Pair<Long, String>?>(null)
+    private var revision = 0L
+    private var createdId: UUID? = null
 
     private val _state = MutableStateFlow<MediaEditState>(
         if (mediaId == null) MediaEditState.Editing(initial = null) else MediaEditState.Loading
@@ -112,7 +107,7 @@ class MediaEditViewModel(
 
     /** Поле ссылки изменилось. Проверка пойдёт сама, когда пользователь перестанет печатать. */
     fun onUrlChanged(url: String) {
-        typedUrl.value = url
+        typedUrl.value = ++revision to url
         // Прошлый ответ описывает уже не то, что в поле: убираем его сразу, не дожидаясь паузы.
         _state.update { state ->
             if (state is MediaEditState.Editing) state.copy(urlCheck = UrlCheck.Idle) else state
@@ -125,53 +120,36 @@ class MediaEditViewModel(
         if (current !is MediaEditState.Editing || current.isSaving) return
         _state.value = current.copy(isSaving = true)
 
+        val intent = if (current.initial == null) {
+            val id = createdId ?: media.id.also { createdId = it }
+            Intent.Create(media.copy(id = id))
+        } else Intent.Edit(EditFields(current.initial, media))
+        val receipt = repository.submit(intent)
         viewModelScope.launch(CoroutineName("save-media")) {
             try {
-                // Запись перечитываем, а не берём снимок, с которым открылся редактор: пока
-                // правили название, ролик мог докачаться, и снимок вернул бы статус назад.
-                val previous = repository.getMedia(media.id)
-                // Новая ссылка — другой ролик: скачанное по старой больше не к месту.
-                val urlChanged = previous != null && previous.url != media.url
-                val toSave = when {
-                    previous == null -> media
-                    urlChanged -> media.copy(position = Position(), downloadStatus = DownloadStatus.Queued, localFileName = null)
-                    else -> media.copy(
-                        downloadStatus = previous.downloadStatus,
-                        localFileName = previous.localFileName
-                    )
-                }
-
-                repository.save(toSave)
-                // Файл удаляем после сохранения: упади сохранение раньше, осталась бы карточка
-                // со старой ссылкой, галочкой «скачано» и без файла.
-                if (urlChanged) downloads.removeFile(toSave.id)
-                // Качаем только то, чего ещё нет: правка названия не должна тянуть ролик заново.
-                if (previous == null || urlChanged) downloads.enqueue(toSave)
+                receipt.await()
                 _events.send(MediaEditEvent.Saved)
             } catch (e: IOException) {
                 log.warn("save {} failed", media.id, e)
                 _state.update { state ->
                     if (state is MediaEditState.Editing) state.copy(isSaving = false) else state
                 }
-                _events.send(MediaEditEvent.ShowError("Не удалось сохранить изменения"))
+                _events.send(MediaEditEvent.ShowError(if (e is Conflict || e is Busy) e.message.orEmpty() else "Не удалось сохранить изменения"))
             }
         }
     }
 
-    /**
-     * Проверка набранной ссылки. `debounce` пропускает только паузы в наборе, а `flatMapLatest`
-     * отменяет проверку прошлой ссылки, как только появилась новая: отмена здесь штатная, а не
-     * ошибка. Ссылку уже сохранённой записи не проверяем — лезть в сеть при каждом открытии
-     * редактора ни к чему, пользователь всё равно увидит статус загрузки в списке.
-     */
-    @OptIn(FlowPreview::class, ExperimentalCoroutinesApi::class)
+    /** Инвалидация сразу при вводе. Задержка принадлежит конкретной версии строки. */
+    @OptIn(ExperimentalCoroutinesApi::class)
     private fun checkTypedUrl() {
         viewModelScope.launch(CoroutineName("check-url")) {
             typedUrl.filterNotNull()
-                .debounce(URL_CHECK_DELAY_MILLIS)
-                .distinctUntilChanged()
-                .flatMapLatest { url -> checkUrl(url) }
-                .collect { check ->
+                .flatMapLatest { (version, url) ->
+                    kotlinx.coroutines.delay(URL_CHECK_DELAY_MILLIS)
+                    checkUrl(url).map { version to it }
+                }
+                .collect { (version, check) ->
+                    if (version != revision) return@collect
                     _state.update { state ->
                         if (state is MediaEditState.Editing) state.copy(urlCheck = check) else state
                     }
