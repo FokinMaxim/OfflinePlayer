@@ -267,4 +267,100 @@ class DefaultMediaRepositoryTest {
         advanceUntilIdle()                                                       // следующая синхронизация
         assertEquals(setOf("typed-meanwhile"), setup.serverTitles())
     }
+    @Test fun `UNDO-01 late PATCH after local undo and two refreshes`() = runTest {
+        val video = media("v").copy(downloadStatus = DownloadStatus.Completed,
+            localFileName = "v.mp4", position = com.example.offlineplayer.media.Position(13, 45))
+        val s = Setup(this, listOf(video))
+        val gate = kotlinx.coroutines.CompletableDeferred<Unit>()
+        s.api.beforePatch = { gate.await() }
+        val refresh = launch { s.repository.refreshFromBackend() }
+        testScheduler.runCurrent()
+        s.repository.delete(video.id)
+        assertTrue(s.onDisk().isEmpty())
+        s.repository.save(video)
+        assertEquals(video.id, s.onDisk().single().id)
+        gate.complete(Unit)
+        refresh.join()
+        advanceUntilIdle()
+        s.restart()
+        repeat(2) { s.repository.refreshFromBackend() }
+        val actual = s.onDisk().single()
+        assertEquals(video.id, actual.id)
+        assertEquals(video.position, actual.position)
+        assertEquals(video.localFileName, actual.localFileName)
+        assertEquals(DownloadStatus.Completed, actual.downloadStatus)
+    }
+
+    @Test fun `5 edit must keep the completed file`() = runTest {
+        val video = media("v")
+        val s = Setup(this, listOf(video))
+        s.repository.updateDownload(video.id, DownloadStatus.Completed, "v.mp4")
+        s.repository.save(video.copy(title = "new"))
+        assertEquals("v.mp4", s.onDisk().single().localFileName)
+    }
+
+    @Test fun `6 server replacement cannot inherit local bytes`() = runTest {
+        val video = media("v").copy(downloadStatus = DownloadStatus.Completed, localFileName = "v.mp4")
+        val s = Setup(this, listOf(video))
+        s.api.serverObjects = listOf(video.copy(url = media("other").url,
+            changedAt = s.now).toStorageObject("tablet"))
+        s.repository.refreshFromBackend()
+        assertTrue(s.onDisk().single().localFileName == null)
+    }
+
+    @Test fun `11 two refreshes share a blocked cycle`() = runTest {
+        val s = Setup(this)
+        val gate = kotlinx.coroutines.CompletableDeferred<Unit>()
+        s.api.beforePatch = { gate.await() }
+        repeat(2) { launch { s.repository.refreshFromBackend() } }
+        testScheduler.runCurrent()
+        gate.complete(Unit)
+        advanceUntilIdle()
+        assertEquals(1, s.api.calls.count { it == "sync" })
+    }
+
+    @Test fun `18 ticks cannot advance the server clock`() = runTest {
+        val video = media("v").copy(localFileName = "v.mp4")
+        val s = Setup(this, listOf(video))
+        repeat(30) { s.repository.checkpoint(video.id, "v.mp4", it, 45) }
+        assertTrue(s.onDisk().single().changedAt <= s.now)
+    }
+    @Test fun `1 delete after GET cannot return in two cycles`() = runTest {
+        val video = media("v")
+        val s = Setup(this, listOf(video))
+        s.repository.refreshFromBackend()
+        val gate = kotlinx.coroutines.CompletableDeferred<Unit>()
+        s.api.beforePatch = { gate.await() }
+        launch { s.repository.refreshFromBackend() }
+        testScheduler.runCurrent()
+        s.repository.delete(video.id)
+        gate.complete(Unit)
+        advanceUntilIdle()
+        repeat(2) { s.repository.refreshFromBackend() }
+        assertTrue(s.onDisk().isEmpty())
+        assertTrue(s.serverTitles().isEmpty())
+    }
+
+    @Test fun `three conflicts exhaust exactly three attempts`() = runTest {
+        val s = Setup(this)
+        s.api.outdatedRevisions = 4
+        try {
+            s.repository.refreshFromBackend()
+            fail("expected conflict")
+        } catch (_: com.example.offlineplayer.network.OutdatedRevisionException) {
+            assertEquals(3, s.api.calls.count { it == "fetchAll" })
+        }
+    }
+
+    @Test fun `12 cancelling the screen does not cancel an accepted patch`() = runTest {
+        val s = Setup(this, listOf(media("a")))
+        val gate = kotlinx.coroutines.CompletableDeferred<Unit>()
+        s.api.beforePatch = { gate.await() }
+        val screen = launch { s.repository.refreshFromBackend() }
+        testScheduler.runCurrent()
+        screen.cancel()
+        gate.complete(Unit)
+        advanceUntilIdle()
+        assertEquals(setOf("a"), s.serverTitles())
+    }
 }

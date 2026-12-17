@@ -281,4 +281,39 @@ class LibraryViewModelTest {
 
         assertEquals(listOf("a"), list.state.value.items.map { it.title })    // без «Обновить»
     }
+    @Test fun `UNDO-01 failed restore keeps a retry instead of promising success`() = runTest {
+        val video = a.copy(downloadStatus = com.example.offlineplayer.media.DownloadStatus.Completed,
+            localFileName = "a.mp4")
+        val repository = FakeMediaRepository(listOf(video))
+        val vm = viewModel(repository)
+        advanceUntilIdle()
+        vm.onAction(LibraryAction.DeleteClicked(video.id))
+        advanceUntilIdle()
+        repository.failSave = true
+        vm.onAction(LibraryAction.UndoDeleteClicked(video))
+        advanceUntilIdle()
+        assertTrue(repository.items.value.isEmpty())
+        assertTrue(vm.state.value.items.isEmpty())
+        assertTrue(vm.state.value.lastDeleted != null)
+    }
+
+    @Test fun `4 failed delete never offers undo`() = runTest {
+        val repository = FakeMediaRepository(listOf(a)).apply { failDelete = true }
+        val vm = viewModel(repository)
+        advanceUntilIdle()
+        vm.onAction(LibraryAction.DeleteClicked(a.id))
+        advanceUntilIdle()
+        assertEquals(listOf(a), vm.state.value.items)
+        assertTrue(vm.state.value.lastDeleted == null)
+    }
+
+    @Test fun `9 dismissal for A cannot consume B`() = runTest {
+        val vm = viewModel(FakeMediaRepository(listOf(a,b)))
+        advanceUntilIdle()
+        vm.onAction(LibraryAction.DeleteClicked(a.id))
+        vm.onAction(LibraryAction.DeleteClicked(b.id))
+        advanceUntilIdle()
+        vm.onAction(LibraryAction.UndoOfferDismissed(a))
+        assertEquals(b, vm.state.value.lastDeleted)
+    }
 }

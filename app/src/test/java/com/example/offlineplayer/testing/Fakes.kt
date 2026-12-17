@@ -66,6 +66,7 @@ class FakeMediaCache(initial: List<SavedMedia> = emptyList()) : MediaCache {
  */
 class FakeMediaApi(var serverObjects: List<StorageObjectDto> = emptyList()) : MediaApi {
     val calls = mutableListOf<String>()
+    var beforePatch: suspend () -> Unit = {}
     var failSync = false
     var syncDelayMillis = 0L
     /** Сколько ближайших PATCH отклонить как «ревизия устарела». */
@@ -83,6 +84,7 @@ class FakeMediaApi(var serverObjects: List<StorageObjectDto> = emptyList()) : Me
 
     override suspend fun sync(objects: List<StorageObjectDto>): List<StorageObjectDto> {
         calls += "sync"
+        beforePatch()
         delay(syncDelayMillis)
         if (failSync) throw IOException("offline")
         if (outdatedRevisions > 0) {
@@ -107,6 +109,7 @@ class FakeMediaRepository(initial: List<SavedMedia> = emptyList()) : MediaReposi
     val items = MutableStateFlow(initial)
     var refreshDelays: List<Long> = emptyList()
     var failRefresh = false
+    var failDelete = false
     var failSave = false
     var failGetMedia = false
     var saveCalls = 0
@@ -153,6 +156,7 @@ class FakeMediaRepository(initial: List<SavedMedia> = emptyList()) : MediaReposi
     }
 
     override suspend fun delete(id: UUID) {
+        if (failDelete) throw IOException("disk")
         items.update { list -> list.filterNot { it.id == id } }
     }
 

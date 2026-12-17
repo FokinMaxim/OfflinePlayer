@@ -262,4 +262,14 @@ class MediaEditViewModelTest {
         assertTrue(downloader.startedIds.isEmpty())
         assertEquals(DownloadStatus.Completed, repository.items.value.single().downloadStatus)
     }
+    @Test fun `14 A B A checks A again`() = runTest {
+        val vm = viewModel(null, FakeMediaRepository())
+        vm.onUrlChanged(a.url.toString())
+        advanceUntilIdle()
+        vm.onUrlChanged("https://example.org/b")
+        advanceTimeBy(10)
+        vm.onUrlChanged(a.url.toString())
+        advanceUntilIdle()
+        assertEquals(2, downloader.checkedUrls.size)
+    }
 }

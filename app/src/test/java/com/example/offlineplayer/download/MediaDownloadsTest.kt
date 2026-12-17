@@ -364,4 +364,38 @@ class MediaDownloadsTest {
         assertEquals(listOf(a.id), downloader.startedIds)                        // вторая так и не началась
         assertEquals(DownloadStatus.Queued, repository.stored(a).downloadStatus)
     }
+    @Test fun `13 two toggles before cancellation completes restart once`() = runTest {
+        val item = media("a")
+        val repository = FakeMediaRepository(listOf(item))
+        val downloads = downloads(repository)
+        downloads.enqueue(item)
+        advanceUntilIdle()
+        repeat(2) { downloads.toggle(repository.stored(item)) }
+        advanceUntilIdle()
+        assertEquals(listOf(item.id, item.id), downloader.startedIds)
+    }
+    @Test fun `7 stale progress cannot change the notification`() = runTest {
+        val a = media("a")
+        val downloads = downloads(FakeMediaRepository(listOf(a)))
+        downloads.enqueue(a)
+        advanceUntilIdle()
+        downloads.stop(a.id)
+        advanceUntilIdle()
+        downloader.reportProgress(a.id, 95)
+        assertTrue(downloads.progress.value.isEmpty())
+        assertNull(downloads.active.value)
+    }
+
+    @Test fun `13 toggle also pauses a waiting request`() = runTest {
+        val a = media("a")
+        val b = media("b")
+        val downloads = downloads(FakeMediaRepository(listOf(a,b)))
+        downloads.enqueue(a)
+        downloads.enqueue(b)
+        advanceUntilIdle()
+        downloads.toggle(b)
+        downloader.finish(a.id, "a.mp4")
+        advanceUntilIdle()
+        assertEquals(listOf(a.id), downloader.startedIds)
+    }
 }

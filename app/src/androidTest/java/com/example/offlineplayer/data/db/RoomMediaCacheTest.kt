@@ -147,4 +147,14 @@ class RoomMediaCacheTest {
 
         assertEquals(listOf("a"), cache().observeAll().first().map { it.title })
     }
+    @Test fun leftoverJsonCannotResurrectTheLastDeletedRow() = runBlocking {
+        val a = savedMedia("a")
+        val backup = listOf(a).toJsonArray().toString()
+        legacyFile.writeText(backup)
+        val first = cache()
+        assertEquals(a.id, first.loadAll().single().id)
+        legacyFile.writeText(backup)
+        first.delete(a.id)
+        assertTrue(cache().loadAll().isEmpty())
+    }
 }
