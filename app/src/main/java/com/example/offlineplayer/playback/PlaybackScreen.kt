@@ -3,11 +3,16 @@ package com.example.offlineplayer.playback
 import android.content.ComponentName
 import android.net.Uri
 import android.os.Bundle
+import androidx.activity.compose.BackHandler
+import androidx.activity.compose.LocalActivity
+import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.core.content.ContextCompat
@@ -124,17 +129,47 @@ fun PlaybackScreen(id: UUID, library: PlaybackLibrary, onBack: () -> Unit) {
         }
     }
 
-    Column(Modifier.fillMaxSize().safeDrawingPadding().padding(16.dp),
-        verticalArrangement = Arrangement.spacedBy(12.dp)) {
-        TextButton(onClick = onBack) { Text("Назад") }
-        Text(current?.media?.title ?: "Плеер", style = MaterialTheme.typography.titleLarge)
+    val activity = LocalActivity.current
+    val windowMode = remember(activity, id) { activity?.let { VideoWindow(it) } }
+    val fullscreen = video && error == null && windowMode?.fullscreen == true
+    BackHandler(enabled = fullscreen) { windowMode?.exit() }
+
+    // В обоих режимах AndroidView остаётся на одном месте в дереве Compose.
+    val layout = if (fullscreen) Modifier.background(Color.Black)
+        else Modifier.safeDrawingPadding().padding(horizontal = 16.dp)
+    Column(Modifier.fillMaxSize().then(layout)) {
+        if (!fullscreen) {
+            Row(verticalAlignment = androidx.compose.ui.Alignment.CenterVertically) {
+                TextButton(onClick = onBack) { Text("Назад") }
+                Text(current?.media?.title ?: "Плеер", style = MaterialTheme.typography.titleLarge,
+                    maxLines = 1, overflow = TextOverflow.Ellipsis)
+            }
+        }
         if (error != null) {
             Text(error.orEmpty())
         } else if (current == null || player == null) {
             CircularProgressIndicator()
         } else if (video) {
-            AndroidView(factory = { PlayerView(it) }, update = { it.player = player },
-                onRelease = { it.player = null }, modifier = Modifier.fillMaxWidth().weight(1f))
+            AndroidView(
+                factory = { context ->
+                    PlayerView(context).apply {
+                        setBackgroundColor(android.graphics.Color.BLACK)
+                        setEnableComposeSurfaceSyncWorkaround(true)
+                    }
+                },
+                update = { view ->
+                    view.player = player
+                    if (windowMode != null) {
+                        view.setFullscreenButtonClickListener(windowMode::setExpanded)
+                        view.setFullscreenButtonState(fullscreen)
+                    }
+                },
+                onRelease = { view ->
+                    windowMode?.exit()
+                    view.player = null
+                },
+                modifier = Modifier.fillMaxWidth().weight(1f)
+            )
         } else {
             key(id) { AudioControls(player) }
         }

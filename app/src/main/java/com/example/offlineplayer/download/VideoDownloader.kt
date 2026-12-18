@@ -20,8 +20,8 @@ interface VideoDownloader {
 
     /**
      * Проверить ссылку и узнать название ролика.
-     * [VideoNotFoundException] — по ссылке ничего нет; [DownloadFailedException] — инструмент
-     * не смог ответить (нет сети, сломался).
+     * [VideoSourceException] описывает ответ сайта или отсутствие подходящего формата.
+     * [DownloadFailedException] означает ошибку инструмента или сети.
      */
     suspend fun fetchInfo(url: String): RemoteVideoInfo
 

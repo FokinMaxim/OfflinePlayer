@@ -116,8 +116,12 @@ fun MediaListItem(
     val content = readableContentColor(container).copy(alpha = if (media.isWatched) 0.6f else 1f)
 
     Card(
-        modifier = modifier.fillMaxWidth().clickable(enabled = media.downloadStatus == DownloadStatus.Completed,
-            onClickLabel = "Открыть плеер", onClick = onPlay),
+        modifier = modifier
+            .fillMaxWidth()
+            .clickable(
+                enabled = media.downloadStatus == DownloadStatus.Completed,
+                onClickLabel = "Открыть плеер", onClick = onPlay
+            ),
         shape = ItemShape,
         colors = CardDefaults.cardColors(containerColor = container, contentColor = content),
         border = BorderStroke(1.dp, Color.Black.copy(alpha = 0.2f))

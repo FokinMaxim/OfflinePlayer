@@ -3,11 +3,13 @@ package com.example.offlineplayer.ui.edit
 import com.example.offlineplayer.data.MediaRepository
 import com.example.offlineplayer.download.DownloadFiles
 import com.example.offlineplayer.download.MediaDownloads
+import com.example.offlineplayer.download.asDownloadError
 import com.example.offlineplayer.media.DownloadStatus
 import com.example.offlineplayer.testing.FakeMediaRepository
 import com.example.offlineplayer.testing.FakeVideoDownloader
 import com.example.offlineplayer.testing.MainDispatcherRule
 import com.example.offlineplayer.testing.media
+import com.yausername.youtubedl_android.YoutubeDLException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.Job
@@ -162,6 +164,25 @@ class MediaEditViewModelTest {
 
         val check = editing(vm.state.value).urlCheck
         assertEquals(UrlCheck.NotFound("Ролик не найден"), check)
+    }
+
+    @Test
+    fun `a site verification challenge explains the failure and the next link still works`() = runTest {
+        downloader.infoFailure = YoutubeDLException(
+            "ERROR: [youtube] abc: Sign in to confirm you’re not a bot. https://example.org/?private=1"
+        ).asDownloadError()
+        val vm = viewModel(null, FakeMediaRepository())
+
+        vm.onUrlChanged("https://youtu.be/one")
+        advanceUntilIdle()
+
+        val check = editing(vm.state.value).urlCheck as UrlCheck.NotFound
+        assertTrue(check.message.contains("подтвердить"))
+        assertFalse(check.message.contains("private"))
+        downloader.infoFailure = null
+        vm.onUrlChanged("https://youtu.be/two")
+        advanceUntilIdle()
+        assertEquals(UrlCheck.Found("Ролик", 60), editing(vm.state.value).urlCheck)
     }
 
     @Test

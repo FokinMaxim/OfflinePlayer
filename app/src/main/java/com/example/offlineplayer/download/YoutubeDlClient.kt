@@ -33,7 +33,7 @@ private val NOT_FOUND_MARKERS = listOf(
 
 /** Настройки, а не зависимости: форматы меняются без правки кода клиента. */
 class DownloadConfig(
-    /** Что скачивать для видео: лучшая картинка до 1080p плюс звук, их склеит FFmpeg. */
+    /** Предпочитаем известное разрешение до 1080p, у прямых ссылок высота бывает неизвестна. */
     val videoFormat: String,
     /** Что скачивать для подкастов и музыки: только звуковая дорожка, склейка не нужна. */
     val audioFormat: String
@@ -126,7 +126,7 @@ class YoutubeDlClient(
         } catch (e: YoutubeDL.CanceledException) {
             throw DownloadCanceledException()
         } catch (e: YoutubeDLException) {
-            throw DownloadFailedException(e.readableReason())
+            throw e.asDownloadError()
         } catch (e: RuntimeException) {
             // Библиотека запускает чужой процесс и читает его вывод: оттуда прилетает что угодно.
             log.warn("yt-dlp failed on {}", id, e)
@@ -190,12 +190,14 @@ class YoutubeDlClient(
 }
 
 /** Ошибка самой ссылки или ошибка инструмента — пользователю это разные сообщения. */
-private fun YoutubeDLException.asDownloadError(): IOException {
+internal fun YoutubeDLException.asDownloadError(): IOException {
     val text = message.orEmpty()
-    return if (NOT_FOUND_MARKERS.any { it in text }) {
-        VideoNotFoundException(readableReason())
-    } else {
-        DownloadFailedException(readableReason())
+    return when {
+        text.contains("Sign in to confirm", ignoreCase = true) &&
+            text.contains("not a bot", ignoreCase = true) -> VerificationRequiredException()
+        text.contains("Requested format is not available", ignoreCase = true) -> VideoFormatException()
+        NOT_FOUND_MARKERS.any { it in text } -> VideoNotFoundException("Ролик по этой ссылке недоступен")
+        else -> DownloadFailedException(readableReason())
     }
 }
 

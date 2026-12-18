@@ -184,6 +184,7 @@ class MediaDownloads(
             status = DownloadStatus.Queued
         } catch (e: Exception) {
             status = DownloadStatus.Failed
+            if (e is VideoSourceException && current(a)) messages.trySend(e.userMessage)
             log.warn("Загрузка не удалась", e)
         } finally {
             withContext(NonCancellable) {

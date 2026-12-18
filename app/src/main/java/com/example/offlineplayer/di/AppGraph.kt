@@ -82,8 +82,9 @@ class AppGraph(private val context: Context) {
 
     private val downloadConfig = DownloadConfig(
         // Картинка до 1080p отдельной дорожкой плюс лучший звук: их склеит FFmpeg.
-        // Запасной вариант `b[height<=1080]` — уже склеенный файл, если дорожек не нашлось.
-        videoFormat = "bv*[height<=1080]+ba/b[height<=1080]",
+        // Сначала берём известное разрешение. У прямого MP4 высота часто неизвестна
+        // до скачивания. Только последний вариант допускает её отсутствие.
+        videoFormat = "bv*[height<=1080]+ba/b[height<=1080]/b[height<=?1080]",
         // m4a играется на Android без лишних преобразований; иначе — лучший доступный звук.
         audioFormat = "ba[ext=m4a]/ba"
     )

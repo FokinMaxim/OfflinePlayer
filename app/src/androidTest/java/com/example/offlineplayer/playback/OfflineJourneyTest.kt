@@ -1,6 +1,9 @@
 package com.example.offlineplayer.playback
 
 import android.content.ComponentName
+import android.content.pm.ActivityInfo
+import android.content.res.Configuration
+import android.view.View
 import android.os.ParcelFileDescriptor
 import android.os.SystemClock
 import android.util.Log
@@ -9,6 +12,7 @@ import androidx.compose.ui.test.junit4.createAndroidComposeRule
 import androidx.media3.common.Player
 import androidx.media3.session.MediaController
 import androidx.media3.session.SessionToken
+import androidx.media3.ui.R as PlayerR
 import androidx.room.Room
 import androidx.test.platform.app.InstrumentationRegistry
 import com.example.offlineplayer.MainActivity
@@ -23,6 +27,62 @@ import java.util.concurrent.TimeUnit
 /** После UndoDeviceTest на отдельном AVD. Запускать после force-stop в авиарежиме без adb reverse. */
 class OfflineJourneyTest {
     @get:Rule val ui = createAndroidComposeRule<MainActivity>()
+
+    @androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)
+    private fun checkVideoRotation(player: Player) {
+        val activity = ui.activity
+        val original = ui.runOnUiThread { activity.requestedOrientation }
+        fun waitForOrientation(expected: Int) {
+            ui.waitUntil(10000) { activity.resources.configuration.orientation == expected }
+            ui.waitForIdle()
+            assertSame(activity, ui.activity)
+        }
+        var interrupted = false
+        val listener = object : Player.Listener {
+            override fun onPlayWhenReadyChanged(playWhenReady: Boolean, reason: Int) {
+                if (!playWhenReady) interrupted = true
+            }
+        }
+        try {
+            ui.runOnUiThread { activity.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_PORTRAIT }
+            waitForOrientation(Configuration.ORIENTATION_PORTRAIT)
+            val frame = ui.runOnUiThread { requireNotNull(activity.findViewById<View>(PlayerR.id.exo_content_frame)) }
+            val start = ui.runOnUiThread {
+                player.addListener(listener)
+                val position = player.currentPosition
+                assertTrue(requireNotNull(activity.findViewById<View>(PlayerR.id.exo_fullscreen)).performClick())
+                position
+            }
+            waitForOrientation(Configuration.ORIENTATION_LANDSCAPE)
+            ui.onNodeWithText("Назад").assertDoesNotExist()
+            ui.waitUntil(5000) { ui.runOnUiThread { player.isPlaying && player.currentPosition > start + 500 } }
+            ui.runOnUiThread { activity.onBackPressedDispatcher.onBackPressed() }
+            waitForOrientation(Configuration.ORIENTATION_PORTRAIT)
+            ui.onNodeWithText("Назад").assertIsDisplayed()
+            ui.runOnUiThread {
+                assertSame(frame, activity.findViewById<View>(PlayerR.id.exo_content_frame))
+                assertTrue(player.isPlaying)
+                assertFalse(interrupted)
+                player.removeListener(listener)
+                player.pause()
+            }
+            ui.waitUntil(5000) { ui.runOnUiThread { !player.isPlaying } }
+            val paused = ui.runOnUiThread { player.currentPosition }
+            ui.runOnUiThread { activity.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_LANDSCAPE }
+            waitForOrientation(Configuration.ORIENTATION_LANDSCAPE)
+            ui.runOnUiThread {
+                assertFalse(player.playWhenReady)
+                assertEquals(paused, player.currentPosition)
+                player.play()
+            }
+        } finally {
+            ui.runOnUiThread {
+                player.removeListener(listener)
+                activity.requestedOrientation = original
+            }
+        }
+        ui.waitUntil(5000) { ui.runOnUiThread { player.isPlaying } }
+    }
 
     @Test fun libraryAfterRestart() {
         val suffix = InstrumentationRegistry.getArguments().getString("journey")
@@ -84,6 +144,8 @@ class OfflineJourneyTest {
         try {
             active(video)
             assertTrue(position() >= before.progressSeconds * 1000L)
+            seek(2000)
+            checkVideoRotation(player)
             seek(29000)
             until("Сохранение вперёд") { row(video).progressSeconds >= 29 }
             seek(9000)

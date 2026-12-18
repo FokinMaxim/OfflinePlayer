@@ -122,11 +122,7 @@ fun MediaEditScreen(
                 value = url,
                 isError = parsedUrl == null,
                 check = urlCheck,
-                onValueChange = {
-                    // Смена ссылки сохраняет уже заполненное название.
-                    if (draft.manualTitle == null && title.isNotBlank()) dispatch(DraftAction.Rename(title))
-                    dispatch(DraftAction.ChangeUrl(it))
-                }
+                onValueChange = { dispatch(DraftAction.ChangeUrl(it)) }
             )
             WatchByDateField(
                 watchByEpochMillis = watchByEpochMillis,

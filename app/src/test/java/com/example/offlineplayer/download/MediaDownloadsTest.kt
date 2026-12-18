@@ -6,11 +6,13 @@ import com.example.offlineplayer.media.SavedMedia
 import com.example.offlineplayer.testing.FakeMediaRepository
 import com.example.offlineplayer.testing.FakeVideoDownloader
 import com.example.offlineplayer.testing.media
+import com.yausername.youtubedl_android.YoutubeDLException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.test.StandardTestDispatcher
 import kotlinx.coroutines.test.TestScope
 import kotlinx.coroutines.test.advanceUntilIdle
@@ -200,6 +202,23 @@ class MediaDownloadsTest {
 
         assertEquals(DownloadStatus.Queued, repository.stored(a).downloadStatus)
         assertFalse(downloads.busy.value)
+    }
+
+    @Test
+    fun `unavailable format is explained without losing the saved card`() = runTest {
+        val item = media("a")
+        val repository = FakeMediaRepository(listOf(item))
+        val downloads = downloads(repository)
+        downloads.enqueue(item)
+        advanceUntilIdle()
+
+        downloader.fail(item.id, YoutubeDLException(
+            "ERROR: [generic] sample: Requested format is not available. Use --list-formats"
+        ).asDownloadError())
+        advanceUntilIdle()
+
+        assertEquals(DownloadStatus.Failed, repository.stored(item).downloadStatus)
+        assertEquals("Для этой записи нет подходящего формата загрузки", downloads.errors.first())
     }
 
     @Test

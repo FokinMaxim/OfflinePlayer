@@ -4,7 +4,7 @@ import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.example.offlineplayer.data.*
 import com.example.offlineplayer.download.VideoDownloader
-import com.example.offlineplayer.download.VideoNotFoundException
+import com.example.offlineplayer.download.VideoSourceException
 import com.example.offlineplayer.media.SavedMedia
 import com.example.offlineplayer.media.toMediaUriOrNull
 import kotlinx.coroutines.CancellationException
@@ -179,7 +179,7 @@ class MediaEditViewModel(
                 // Не только IOException: за загрузчиком стоит чужой процесс, и любая его
                 // неожиданность убила бы подписку на поле ввода, а с ней и проверку ссылок.
                 // В лог только хост: в ссылках бывают подписанные параметры и логины.
-                log.info("cannot check a link to {}: {}", uri.host, e.message)
+                log.info("cannot check a link to {}: {}", uri.host, e.javaClass.simpleName)
                 UrlCheck.NotFound(e.toCheckMessage())
             }
         )
@@ -187,7 +187,7 @@ class MediaEditViewModel(
 
     /** Пользователю важно одно: дело в ссылке или в связи. */
     private fun Throwable.toCheckMessage(): String = when (this) {
-        is VideoNotFoundException -> message ?: "Ролик по этой ссылке не найден"
+        is VideoSourceException -> userMessage
         else -> "Не удалось проверить ссылку"
     }
 

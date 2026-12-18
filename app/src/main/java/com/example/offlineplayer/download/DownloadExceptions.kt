@@ -9,8 +9,16 @@ import java.io.IOException
  * по-прежнему проходит мимо и отменяет корутину.
  */
 
-/** По ссылке ничего не нашлось: ролик удалён, ссылка с опечаткой или сайт нам не по зубам. */
-class VideoNotFoundException(reason: String) : IOException(reason)
+/** Для редактора и списка используем одно сообщение без адреса и вывода yt-dlp. */
+sealed class VideoSourceException(val userMessage: String) : IOException(userMessage)
+
+class VideoNotFoundException(reason: String) : VideoSourceException(reason)
+
+class VerificationRequiredException : VideoSourceException(
+    "Сайт просит подтвердить, что вы не робот. Попробуйте позже или укажите другую ссылку."
+)
+
+class VideoFormatException : VideoSourceException("Для этой записи нет подходящего формата загрузки")
 
 /** Загрузку остановил пользователь. Не ошибка: недокачанное остаётся на диске для докачки. */
 class DownloadCanceledException : IOException("Загрузка остановлена")
