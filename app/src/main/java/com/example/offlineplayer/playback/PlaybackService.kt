@@ -75,7 +75,7 @@ class PlaybackService : MediaSessionService() {
                     finishedId = null
                 } else if (reason == Player.DISCONTINUITY_REASON_SEEK) {
                     finishedId = null
-                    checkpoint(PositionEvent.Seek)
+                    save(newPosition.mediaItem, newPosition.positionMs, null, PositionEvent.Seek)
                 }
             }
         })

@@ -25,8 +25,7 @@ import com.example.offlineplayer.media.MediaType
 import androidx.lifecycle.repeatOnLifecycle
 import com.example.offlineplayer.ui.list.formatDuration
 import kotlinx.coroutines.delay
-import kotlinx.coroutines.flow.first
-import java.io.IOException
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import java.util.UUID
 import java.util.concurrent.ExecutionException
 
@@ -42,16 +41,13 @@ import java.util.concurrent.ExecutionException
 fun PlaybackScreen(id: UUID, library: PlaybackLibrary, onBack: () -> Unit) {
     val context = LocalContext.current
     val lifecycle = LocalLifecycleOwner.current.lifecycle
-    var source by remember(id) { mutableStateOf<PlaybackSource?>(null) }
-    var error by remember(id) { mutableStateOf<String?>(null) }
-    var controller by remember { mutableStateOf<MediaController?>(null) }
-    LaunchedEffect(id, context) {
-        val request = library.requestOpen()
-        snapshotFlow { controller }.first { it != null }
-        try { source = library.open(id, request) }
-        catch (e: IOException) { error = e.localizedMessage ?: "Не удалось открыть файл" }
-    }
-    DisposableEffect(context) {
+    val scope = rememberCoroutineScope()
+    val opening = remember(library, id, context) { PlaybackOpening(id, library, scope) }
+    val state by opening.state.collectAsStateWithLifecycle()
+    val error = (state as? PlaybackState.Failed)?.message
+    var controller by remember(opening) { mutableStateOf<MediaController?>(null) }
+    DisposableEffect(opening) {
+        opening.connect()
         val token = SessionToken(context, ComponentName(context, PlaybackService::class.java))
         val future = MediaController.Builder(context, token).buildAsync()
         var disposed = false
@@ -59,8 +55,9 @@ fun PlaybackScreen(id: UUID, library: PlaybackLibrary, onBack: () -> Unit) {
             if (!disposed) {
                 try {
                     controller = future.get()
+                    opening.dispatch(PlaybackAction.Connected)
                 } catch (e: ExecutionException) {
-                    error = "Не удалось подключиться к плееру"
+                    opening.dispatch(PlaybackAction.Failure("Не удалось подключиться к плееру"))
                 }
             }
         }, ContextCompat.getMainExecutor(context))
@@ -70,7 +67,7 @@ fun PlaybackScreen(id: UUID, library: PlaybackLibrary, onBack: () -> Unit) {
         }
     }
 
-    val current = source
+    val current = state.sourceOrNull
     val player = controller
     val video = current?.media?.let { it.type == MediaType.Video && !it.isOnlyAudio } == true
     if (current != null && player != null) {
@@ -78,11 +75,11 @@ fun PlaybackScreen(id: UUID, library: PlaybackLibrary, onBack: () -> Unit) {
             val item = current.media
             val listener = object : Player.Listener {
                 override fun onPlaybackStateChanged(playbackState: Int) {
-                    if (playbackState == Player.STATE_READY) error = null
+                    if (playbackState == Player.STATE_READY) opening.dispatch(PlaybackAction.PlayerReady)
                 }
 
                 override fun onPlayerError(failure: PlaybackException) {
-                    error = "Не удалось воспроизвести скачанный файл"
+                    opening.dispatch(PlaybackAction.Failure("Не удалось воспроизвести скачанный файл"))
                 }
             }
             player.addListener(listener)

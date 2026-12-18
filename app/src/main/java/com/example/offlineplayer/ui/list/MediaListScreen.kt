@@ -89,7 +89,7 @@ fun MediaListScreen(
             TopAppBar(
                 title = { Text("Библиотека") },
                 actions = {
-                    TextButton(onClick = { onAction(LibraryAction.RefreshRequested) }) {
+                    TextButton(onClick = { onAction(LibraryAction.Refresh) }) {
                         Text("Обновить")
                     }
                 }
@@ -103,9 +103,9 @@ fun MediaListScreen(
         snackbarHost = {
             androidx.compose.foundation.layout.Column {
                 SnackbarHost(snackbarHostState)
-                state.offer?.let { offer ->
+                state.availableUndo?.let { offer ->
                     androidx.compose.material3.Snackbar(action = {
-                        TextButton(onClick = { onAction(LibraryAction.UndoDeleteClicked(offer.token)) }) {
+                        TextButton(onClick = { onAction(LibraryAction.UndoDelete(offer.token)) }) {
                             Text("Отменить")
                         }
                     }) { Text("Запись удалена") }
@@ -118,11 +118,12 @@ fun MediaListScreen(
                 .fillMaxSize()
                 .padding(innerPadding)
         ) {
+            val visible = state.visibleItems
             when {
-                state.items.isEmpty() && state.isLoading ->
+                visible.isEmpty() && state.isLoading ->
                     CircularProgressIndicator(modifier = Modifier.align(Alignment.Center))
 
-                state.items.isEmpty() ->
+                visible.isEmpty() ->
                     Text("Пока ничего нет — нажмите «+»", modifier = Modifier.align(Alignment.Center))
 
                 else -> LazyColumn(
@@ -130,21 +131,21 @@ fun MediaListScreen(
                     contentPadding = PaddingValues(start = 16.dp, top = 16.dp, end = 16.dp, bottom = 88.dp),
                     verticalArrangement = Arrangement.spacedBy(12.dp)
                 ) {
-                    items(state.items, key = { it.id.toString() }) { media ->
+                    items(visible, key = { it.id.toString() }) { media ->
                         SwipeableMediaListItem(
                             media = if (media.id in state.waiting) media.copy(downloadStatus = com.example.offlineplayer.media.DownloadStatus.Downloading) else media,
                             progress = state.progressById[media.id],
                             onEdit = { onEdit(media) },
                             onPlay = { onPlay(media) },
-                            onDelete = { onAction(LibraryAction.DeleteClicked(media.id)) },
-                            onDownloadClick = { onAction(LibraryAction.DownloadClicked(media)) },
+                            onDelete = { onAction(LibraryAction.DeleteMedia(media.id)) },
+                            onDownloadClick = { onAction(LibraryAction.ToggleDownload(media)) },
                             modifier = Modifier.animateItem()
                         )
                     }
                 }
             }
 
-            if (state.isRefreshing || state.sync is com.example.offlineplayer.data.SyncState.Running) {
+            if (state.isBusy) {
                 LinearProgressIndicator(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -165,7 +166,7 @@ private val previewItems = listOf(
 private fun MediaListScreenPreview() {
     OfflinePlayerTheme {
         MediaListScreen(
-            state = LibraryState(items = previewItems, isRefreshing = true),
+            state = LibraryState(items = previewItems, awaitingRefresh = true),
             events = emptyFlow(),
             onAction = {},
             onAdd = {},

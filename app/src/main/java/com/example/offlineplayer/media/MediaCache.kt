@@ -29,6 +29,10 @@ interface MediaCache : Journal {
     /** Одна запись по id; null, если такой нет. */
     suspend fun get(id: UUID): SavedMedia?
 
+    /** Проверка внутри очереди. Скрытые строки доступны только для завершения Undo и защиты файлов. */
+    suspend fun visible(id: UUID): SavedMedia? =
+        if (pending().any { it.status == "offer" && it.uid == id.toString() }) null else get(id)
+
     /** Заменяет весь кэш списком [items]. */
     suspend fun saveAll(items: List<SavedMedia>)
 

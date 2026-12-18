@@ -33,14 +33,12 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.saveable.Saver
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.tooling.preview.Preview
 import androidx.compose.ui.tooling.preview.PreviewScreenSizes
 import androidx.compose.ui.unit.dp
@@ -53,11 +51,6 @@ import java.net.URI
 import java.time.Instant
 import java.time.ZoneId
 import java.time.format.DateTimeFormatter
-
-private val ColorSaver = Saver<Color, Int>(
-    save = { it.toArgb() },
-    restore = { Color(it) }
-)
 
 private val dateFormatter = DateTimeFormatter.ofPattern("dd.MM.yyyy")
 
@@ -83,33 +76,24 @@ fun MediaEditScreen(
     onPickedColorConsumed: () -> Unit,
     modifier: Modifier = Modifier
 ) {
-    val draftId = rememberSaveable { (initial?.id ?: java.util.UUID.randomUUID()).toString() }
-    var title by rememberSaveable { mutableStateOf(initial?.title.orEmpty()) }
-    var url by rememberSaveable { mutableStateOf(initial?.url?.toString().orEmpty()) }
-    var type by rememberSaveable { mutableStateOf(initial?.type ?: MediaType.Video) }
-    var isWatched by rememberSaveable { mutableStateOf(initial?.isWatched ?: false) }
-    var tagColor by rememberSaveable(stateSaver = ColorSaver) { mutableStateOf(initial?.tagColor ?: Color.White) }
-    var customColor by rememberSaveable(stateSaver = ColorSaver) { mutableStateOf(initial?.tagColor ?: Color.White) }
-    var watchByEpochMillis by rememberSaveable { mutableStateOf(initial?.watchByEpochMillis) }
-
+    var draft by rememberSaveable(stateSaver = MediaDraft.saver) { mutableStateOf(MediaDraft(initial)) }
+    fun dispatch(action: DraftAction) {
+        draft = draft.reduce(action)
+        if (action is DraftAction.ChangeUrl) onUrlChanged(action.value)
+    }
     LaunchedEffect(pickedColor) {
         if (pickedColor != null) {
-            customColor = pickedColor
-            tagColor = pickedColor
+            dispatch(DraftAction.PickCustomColor(pickedColor))
             onPickedColorConsumed()
         }
     }
 
-    // Название ролика — подсказка, а не замена введённому: занятое поле не трогаем. Подставляем
-    // один раз на ссылку, иначе после поворота оно вернулось бы в поле, очищенное пользователем.
-    var titleSuggested by rememberSaveable { mutableStateOf(false) }
-    LaunchedEffect(urlCheck) {
-        if (urlCheck is UrlCheck.Found && !titleSuggested) {
-            titleSuggested = true
-            if (title.isBlank()) title = urlCheck.title
-        }
-    }
-
+    val title = draft.title(urlCheck)
+    val url = draft.url
+    val isWatched = draft.isWatched
+    val watchByEpochMillis = draft.watchByEpochMillis
+    val type = draft.type
+    val tagColor = draft.tagColor
     val parsedUrl = remember(url) { url.toMediaUriOrNull() }
     val canSave = parsedUrl != null && title.isNotBlank()
 
@@ -123,7 +107,7 @@ fun MediaEditScreen(
     ) {
         WatchedCheckbox(
             isWatched = isWatched,
-            onCheckedChange = { isWatched = it }
+            onCheckedChange = { dispatch(DraftAction.SetWatched(it)) }
         )
 
         // "Дело сделано" — карточка сереет: контент ниже рисуется с уменьшенной непрозрачностью.
@@ -131,27 +115,29 @@ fun MediaEditScreen(
             modifier = Modifier.alpha(if (isWatched) 0.5f else 1f),
             verticalArrangement = Arrangement.spacedBy(16.dp)
         ) {
-            GrowingTitleField(value = title, onValueChange = { title = it })
+            GrowingTitleField(value = title, onValueChange = {
+                dispatch(DraftAction.Rename(it))
+            })
             UrlField(
                 value = url,
                 isError = parsedUrl == null,
                 check = urlCheck,
                 onValueChange = {
-                    url = it
-                    titleSuggested = false        // другая ссылка — можно подсказать снова
-                    onUrlChanged(it)
+                    // Смена ссылки сохраняет уже заполненное название.
+                    if (draft.manualTitle == null && title.isNotBlank()) dispatch(DraftAction.Rename(title))
+                    dispatch(DraftAction.ChangeUrl(it))
                 }
             )
             WatchByDateField(
                 watchByEpochMillis = watchByEpochMillis,
-                onDateSelected = { watchByEpochMillis = it }
+                onDateSelected = { dispatch(DraftAction.SetDate(it)) }
             )
-            TypeRow(selectedType = type, onTypeSelected = { type = it })
+            TypeRow(selectedType = type, onTypeSelected = { dispatch(DraftAction.SetType(it)) })
             ColorRow(
                 selectedColor = tagColor,
-                onColorSelected = { tagColor = it },
-                customPreviewColor = customColor,
-                onCustomColorLongPress = { onPickColor(customColor) }
+                onColorSelected = { dispatch(DraftAction.SetColor(it)) },
+                customPreviewColor = draft.customColor,
+                onCustomColorLongPress = { onPickColor(draft.customColor) }
             )
         }
 
@@ -169,7 +155,7 @@ fun MediaEditScreen(
                         tagColor = tagColor,
                         watchByEpochMillis = watchByEpochMillis
                     ) ?: SavedMedia(
-                        id = java.util.UUID.fromString(draftId),
+                        id = java.util.UUID.fromString(draft.id),
                         title = title,
                         url = validUrl,
                         type = type,

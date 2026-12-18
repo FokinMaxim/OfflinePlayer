@@ -52,7 +52,7 @@ class LibraryViewModel(
         viewModelScope.launch(CoroutineName("observe-downloads")) {
             downloads.progress.collect { onAction(LibraryAction.DownloadProgressChanged(it)) }
         }
-        onAction(LibraryAction.RefreshRequested)
+        onAction(LibraryAction.Refresh)
     }
 
     private fun message(text: String) { messages.trySend(LibraryEvent.ShowError(text)) }
@@ -60,19 +60,30 @@ class LibraryViewModel(
     fun onAction(action: LibraryAction) {
         val old = current.value
         val next = executor.execute(old, action)
-        if (action is LibraryAction.DownloadClicked) {
-            downloads.toggle(action.media)
-            return
-        }
         if (next === old) return
-        current.value = if (next.command == null) next else executor.execute(next, LibraryAction.CommandAccepted)
+        current.value = next
+        // Переход обрабатываем синхронно. StateFlow может объединять соседние значения.
+        if (next.refreshRequestId != old.refreshRequestId) submit(Intent.Refresh, next.refreshRequestId)
+        if (next.pending.size > old.pending.size) submit(next.pending.last())
         if (action is LibraryAction.RefreshFinished) action.error?.let { message(it.toSyncMessage()) }
-        val command = next.command ?: return
-        val receipt = repository.submit(command)
+        if (action is LibraryAction.OperationFinished) {
+            action.error?.let { message(it.message ?: "Не удалось изменить медиатеку") }
+        }
+    }
+
+    private fun submit(intent: Intent, refresh: Int? = null) {
+        val receipt = repository.submit(intent)
         viewModelScope.launch(CoroutineName("library-receipt")) {
-            val failure = try { receipt.await(); null } catch (e: IOException) { e }
-            if (command == Intent.Refresh) onAction(LibraryAction.RefreshFinished(next.refreshRequestId, failure))
-            else if (failure != null) message(failure.message ?: "Не удалось изменить медиатеку")
+            var failure: IOException? = null
+            try {
+                receipt.await()
+            } catch (e: IOException) {
+                failure = e
+            } finally {
+                // Отмена транспорта завершает ожидание у живого экрана и пробрасывается дальше.
+                if (isActive) onAction(if (refresh != null) LibraryAction.RefreshFinished(refresh, failure)
+                    else LibraryAction.OperationFinished(intent, failure))
+            }
         }
     }
 }

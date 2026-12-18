@@ -38,6 +38,13 @@ fun media(title: String, downloadedAtMillis: Long = 1_000) = SavedMedia(
  */
 class FakeMediaCache(initial: List<SavedMedia> = emptyList()) : MediaCache {
     private val state = MutableStateFlow(initial)
+    private val visibleRows = MutableStateFlow(initial)
+    private var inTransaction = false
+    private fun publishRows() {
+        if (inTransaction) return
+        val hidden = journal.values.filter { it.status == "offer" }.map { it.uid }.toSet()
+        visibleRows.value = state.value.filterNot { it.id.toString() in hidden }
+    }
     val journal = mutableMapOf<String, Operation>()
     var beforeCommit: suspend () -> Unit = {}
     override suspend fun operation(token: String) = journal[token]
@@ -47,19 +54,23 @@ class FakeMediaCache(initial: List<SavedMedia> = emptyList()) : MediaCache {
     override suspend fun <T> transaction(block: suspend () -> T): T {
         val old = journal.toMap()
         val rows = state.value
+        inTransaction = true
         return try { block().also { beforeCommit() } }
         catch (t: Throwable) {
             state.value = rows
             journal.clear()
             journal.putAll(old)
             throw t
+        } finally {
+            inTransaction = false
+            publishRows()
         }
     }
 
     /** Что сейчас «на диске» — для проверок из тестов. */
     val items: List<SavedMedia> get() = state.value
 
-    override fun observeAll(): Flow<List<SavedMedia>> = state
+    override fun observeAll(): Flow<List<SavedMedia>> = visibleRows
 
     override suspend fun loadAll(): List<SavedMedia> = state.value
 
@@ -67,15 +78,18 @@ class FakeMediaCache(initial: List<SavedMedia> = emptyList()) : MediaCache {
 
     override suspend fun saveAll(items: List<SavedMedia>) {
         state.value = items
+        publishRows()
     }
 
     override suspend fun put(media: SavedMedia) {
         state.update { list -> list.filterNot { it.id == media.id } + media }
+        publishRows()
     }
 
     override suspend fun delete(id: UUID): Boolean {
         val had = state.value.any { it.id == id }
         state.update { list -> list.filterNot { it.id == id } }
+        publishRows()
         return had
     }
 }

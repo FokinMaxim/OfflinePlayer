@@ -95,7 +95,7 @@ class AppGraph(private val context: Context) {
     )
 
     private val appScope: CoroutineScope by lazy {
-        CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+        CoroutineScope(SupervisorJob() + Dispatchers.Main)
     }
 
     /**
@@ -137,6 +137,7 @@ class AppGraph(private val context: Context) {
             pendingDeletions = PendingDeletions(File(context.filesDir, libraryConfig.pendingDeletionsFileName), Dispatchers.IO),
             clock = { Instant.now() },
             files = downloadFiles,
+            computation = Dispatchers.Default,
             syncScope = appScope
         )
     }

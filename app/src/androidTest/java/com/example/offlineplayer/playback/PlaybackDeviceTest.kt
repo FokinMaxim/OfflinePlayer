@@ -103,6 +103,11 @@ class PlaybackDeviceTest {
                     position(video.id) == 0
             }
             assertTrue(runBlocking { (dao.getById(video.id.toString())?.durationSeconds ?: 0) > 0 })
+            // Повтор без закрытия экрана должен снова сохранять позицию.
+            compose.runOnUiThread { controller.seekTo(0); controller.play() }
+            compose.waitUntil(10_000) { compose.runOnUiThread { controller.isPlaying } }
+            compose.runOnUiThread { controller.seekTo(3_000); controller.pause() }
+            compose.waitUntil(5_000) { position(video.id) == 3 }
             show(missing.id)
             compose.waitUntil(5_000) {
                 compose.onAllNodes(androidx.compose.ui.test.hasText("Скачанный файл недоступен"))

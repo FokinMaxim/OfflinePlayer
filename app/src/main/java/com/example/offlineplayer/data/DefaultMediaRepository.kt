@@ -26,7 +26,8 @@ class DefaultMediaRepository(
     private val syncScope: CoroutineScope,
     capacity: Int = 64,
     private val undoMillis: Long = 5000,
-    private val files: com.example.offlineplayer.download.DownloadFiles? = null
+    private val files: com.example.offlineplayer.download.DownloadFiles? = null,
+    computation: CoroutineDispatcher? = null
 ) : MediaRepository {
     private val queue = CommandQueue(syncScope, capacity)
     private val errors = Channel<IOException>(Channel.UNLIMITED)
@@ -34,9 +35,10 @@ class DefaultMediaRepository(
     private val pending = MutableStateFlow<List<Operation>>(emptyList())
     override val work = pending.asStateFlow()
     private val sync = LibrarySync(cache, queue, api, deviceIdStore, pendingDeletions, clock,
-        syncScope, ::publish) { errors.trySend(it) }
+        syncScope, computation ?: kotlin.coroutines.EmptyCoroutineContext, ::publish) { errors.trySend(it) }
     override val syncState = sync.state.asStateFlow()
     private val timers = mutableMapOf<String, Long>()
+    private val finalizing = mutableSetOf<String>()
     private val retry = mutableMapOf<String, Operation>()
     private var playing: Session? = null
     private var lastNumber = 0L
@@ -76,7 +78,7 @@ class DefaultMediaRepository(
                 if (item.localFileName != null && storage.readable(item.localFileName)) return@launch
                 queue.send {
                     change(false) {
-                        val current = cache.get(item.id) ?: return@change
+                        val current = cache.visible(item.id) ?: return@change
                         if (current.generation == item.generation && current.localFileName == item.localFileName &&
                             current.downloadStatus == DownloadStatus.Completed) {
                             cache.put(current.copy(downloadStatus = DownloadStatus.Failed, localFileName = null))
@@ -89,7 +91,7 @@ class DefaultMediaRepository(
     }
 
     override fun observeLibrary() = cache.observeAll()
-    override suspend fun getMedia(id: UUID) = queue.send { cache.get(id) }
+    override suspend fun getMedia(id: UUID) = queue.send { cache.visible(id) }
 
     override fun submit(intent: Intent): Deferred<Unit> {
         val accepted = clock().toEpochMilli()
@@ -109,7 +111,7 @@ class DefaultMediaRepository(
 
     override suspend fun save(media: SavedMedia) = queue.send {
         change {
-            val current = cache.get(media.id)
+            val current = cache.visible(media.id)
             if (current == null && (media.localVersion != 0L || cache.operation("create:${media.id}") != null ||
                     cache.pending().any { it.uid == media.id.toString() })) throw Conflict()
             val next = current?.let { EditFields(it, media).apply(it) } ?: media
@@ -126,13 +128,13 @@ class DefaultMediaRepository(
             is Intent.Create -> change {
                 val key = "create:${intent.item.id}"
                 if (cache.operation(key) != null) return@change
-                if (cache.get(intent.item.id) != null || cache.pending().any { it.uid == intent.item.id.toString() })
+                if (cache.visible(intent.item.id) != null || cache.pending().any { it.uid == intent.item.id.toString() })
                     throw Conflict()
                 write(null, intent.item)
             }
             is Intent.Edit -> change {
                 if (cache.operation(intent.token) != null) return@change
-                val current = cache.get(intent.fields.id) ?: throw Conflict("Запись удалена")
+                val current = cache.visible(intent.fields.id) ?: throw Conflict("Запись удалена")
                 write(current, intent.fields.apply(current))
                 cache.record(Operation(intent.token, "done", cache.version()))
             }
@@ -142,7 +144,7 @@ class DefaultMediaRepository(
             is Intent.Resolve -> change { resolve(intent) }
             is Intent.Start -> change(false) {
                 val a = intent.attempt
-                val item = cache.get(a.id) ?: return@change
+                val item = cache.visible(a.id) ?: return@change
                 val receipt = "attempt:${a.token}"
                 if (cache.operation(receipt) != null) return@change
                 if (item.generation != a.generation || item.downloadStatus == DownloadStatus.Completed ||
@@ -154,7 +156,7 @@ class DefaultMediaRepository(
                 val a = intent.attempt
                 if (cache.operation("download:${a.id}")?.attempt() == a) {
                     cache.forget("download:${a.id}")
-                    cache.get(a.id)?.let { cache.put(it.copy(downloadStatus = DownloadStatus.Queued)) }
+                    cache.visible(a.id)?.let { cache.put(it.copy(downloadStatus = DownloadStatus.Queued)) }
                 }
             }
             Intent.Refresh -> error("Обновление имеет отдельную квитанцию")
@@ -187,6 +189,12 @@ class DefaultMediaRepository(
     }
 
     private suspend fun deletion(action: DeleteAction, token: String) {
+        if (action is DeleteAction.UndoExpired && pending.value.any {
+            it.token == token && it.status == "offer" && action.received >= it.deadline
+        }) {
+            finalizing.add(token)
+            pending.value = pending.value.map { if (it.token == token) it.copy(status = "finalizing") else it }
+        }
         var step: Deletion = Deletion.Idle
         val result = try {
             cache.transaction {
@@ -196,34 +204,34 @@ class DefaultMediaRepository(
                 step = reduceDeletion(initial, action)
                 when (val stage = step) {
                     is Deletion.Deleting -> {
-                        val item = cache.get(stage.id) ?: throw Conflict("Запись уже удалена")
+                        val item = cache.visible(stage.id) ?: throw Conflict("Запись уже удалена")
                         val number = cache.nextVersion()
-                        // Undo должен вернуть и защиту ещё не подтверждённой замены источника.
-                        val sourcePending = cache.operation("dirty:${item.id}")?.status in setOf("source", "sourceConflict")
-                        val snapshot = item.json.put("positionVersion", item.positionVersion)
-                            .put("sourcePending", sourcePending).toString()
+                        // Живая строка и её время правки остаются неизменными до конца окна.
                         val offer = Operation(token, "offer", number, item.id.toString(), item.generation,
-                            clock().toEpochMilli() + undoMillis, snapshot)
-                        cache.delete(item.id)
+                            clock().toEpochMilli() + undoMillis)
                         cache.forget("download:${item.id}")
-                        cache.forget("dirty:${item.id}")
                         cache.record(offer)
                         DeleteAction.DeleteCommitted(offer)
                     }
                     is Deletion.Restoring -> {
                         val item = stage.offer.snapshot()
-                        if (cache.get(item.id) != null) throw Conflict()
                         val number = cache.nextVersion()
-                        cache.put(item.copy(localVersion = number,
-                            changedAt = maxOf(clock(), item.changedAt.plusSeconds(1))))
+                        // У прежних версий v2 строка была только в JSON журнала.
+                        if (stage.offer.payload != null) {
+                            if (cache.get(item.id) != null) throw Conflict()
+                            val source = JSONObject(stage.offer.payload).optBoolean("sourcePending")
+                            cache.record(Operation("dirty:${item.id}", if (source) "source" else "dirty",
+                                number, item.id.toString()))
+                        }
+                        cache.put(item.copy(localVersion = number))
                         cache.record(stage.offer.copy(status = "done", payload = "restored"))
-                        val status = if (JSONObject(stage.offer.payload.orEmpty()).optBoolean("sourcePending"))
-                            "source" else "dirty"
-                        cache.record(Operation("dirty:${item.id}", status, number, item.id.toString()))
                         DeleteAction.RestoreCommitted
                     }
                     is Deletion.Finalizing -> {
-                        cache.retire(stage.offer.snapshot(), cache.nextVersion())
+                        val item = stage.offer.snapshot()
+                        if (stage.offer.payload == null) cache.delete(item.id)
+                        cache.forget("dirty:${item.id}")
+                        cache.retire(item, cache.nextVersion())
                         cache.record(stage.offer.copy(status = "delete", payload = null))
                         DeleteAction.Finalized
                     }
@@ -248,7 +256,7 @@ class DefaultMediaRepository(
         val stage = step
         retry.remove(token)
         transition(stage, result)
-        if (stage is Deletion.Restoring) cache.get(stage.offer.id)?.takeIf { it.downloadStatus == DownloadStatus.Completed }?.let(::verify)
+        if (stage is Deletion.Restoring) cache.visible(stage.offer.id)?.takeIf { it.downloadStatus == DownloadStatus.Completed }?.let(::verify)
         if (result !is DeleteAction.DeleteCommitted) sync.request(false)
     }
 
@@ -258,8 +266,13 @@ class DefaultMediaRepository(
         publish()
     }
 
-    private fun Operation.snapshot(): SavedMedia {
-        val json = JSONObject(requireNotNull(payload))
+    private suspend fun Operation.snapshot(): SavedMedia {
+        if (payload == null) {
+            val item = cache.get(id)?.takeIf { it.generation == generation } ?: throw Conflict()
+            return if (item.downloadStatus == DownloadStatus.Downloading)
+                item.copy(downloadStatus = DownloadStatus.Queued) else item
+        }
+        val json = JSONObject(payload)
         val item = SavedMedia.parse(json) ?: throw IOException("Не удалось восстановить запись")
         return item.copy(generation = generation, positionVersion = json.optLong("positionVersion"),
             downloadStatus = if (item.downloadStatus == DownloadStatus.Downloading) DownloadStatus.Queued else item.downloadStatus)
@@ -271,7 +284,8 @@ class DefaultMediaRepository(
             if (ops.any { it.uid == session.id.toString() && it.generation == session.generation &&
                     (it.status == "offer" || it.status == "clean") }) playing = null
         }
-        pending.value = ops
+        finalizing.retainAll(ops.filter { it.status == "offer" }.map { it.token }.toSet())
+        pending.value = ops.map { if (it.token in finalizing) it.copy(status = "finalizing") else it }
         ops.filter { it.status == "offer" }.forEach(::scheduleExpiry)
         timers.keys.retainAll(ops.map { it.token }.toSet())
     }
@@ -280,10 +294,19 @@ class DefaultMediaRepository(
         if (timers.put(op.token, op.deadline) == op.deadline) return
         syncScope.launch(CoroutineName("undo-${op.token}")) {
             delay((op.deadline - clock().toEpochMilli()).coerceAtLeast(0))
-            try {
-                queue.send { execute(Intent.Expire(op.token), maxOf(clock().toEpochMilli(), op.deadline)) }
-            } catch (e: IOException) {
-                errors.trySend(e)
+            var backoff = 1000L
+            while (isActive) {
+                try {
+                    queue.send {
+                        if (timers[op.token] == op.deadline)
+                            execute(Intent.Expire(op.token), maxOf(clock().toEpochMilli(), op.deadline))
+                    }
+                    break
+                } catch (e: IOException) {
+                    if (backoff == 1000L) errors.trySend(FinalizeFailed(e))
+                    delay(backoff)
+                    backoff = (backoff * 2).coerceAtMost(30_000L)
+                }
             }
         }
     }
@@ -292,12 +315,12 @@ class DefaultMediaRepository(
         val op = cache.operation(intent.token) ?: return
         if (op.status == "legacyJson") {
             if (intent.keep) for (item in JSONArray(op.payload).parseSavedMediaList()) {
-                if (cache.get(item.id) == null && cache.pending().none { it.uid == item.id.toString() })
+                if (cache.visible(item.id) == null && cache.pending().none { it.uid == item.id.toString() })
                     cache.put(item.copy(localVersion = cache.nextVersion()))
             }
             cache.record(Operation("json", "marker", 0))
         } else if (op.status == "sourceConflict") {
-            val item = cache.get(op.id) ?: return
+            val item = cache.visible(op.id) ?: return
             val remote = op.payload?.let { SavedMedia.parse(JSONObject(it)) }
             val version = cache.nextVersion()
             if (intent.keep) {
@@ -313,7 +336,7 @@ class DefaultMediaRepository(
             }
         } else if (op.status == "conflict") {
             if (!intent.keep) {
-                cache.get(op.id)?.let { cache.retire(it, cache.nextVersion()) }
+                cache.visible(op.id)?.let { cache.retire(it, cache.nextVersion()) }
                 cache.delete(op.id)
             }
             cache.record(op.copy(status = if (intent.keep) "done" else "delete", version = cache.nextVersion()))
@@ -324,7 +347,7 @@ class DefaultMediaRepository(
         val item = cache.transaction {
             val key = "download:${attempt.id}"
             val op = cache.operation(key) ?: return@transaction null
-            val media = cache.get(attempt.id) ?: return@transaction null
+            val media = cache.visible(attempt.id) ?: return@transaction null
             if (op.attempt() != attempt || media.generation != attempt.generation || op.status != "waiting")
                 return@transaction null
             cache.record(op.copy(status = "running"))
@@ -337,7 +360,7 @@ class DefaultMediaRepository(
     override suspend fun finish(attempt: Attempt, status: DownloadStatus, file: String?) = queue.send {
         change(false) {
             val op = cache.operation("download:${attempt.id}")
-            val item = cache.get(attempt.id)
+            val item = cache.visible(attempt.id)
             if (item != null && item.generation == attempt.generation && op?.attempt() == attempt) {
                 cache.put(item.copy(downloadStatus = status, localFileName = file))
                 cache.forget(op.token)
@@ -366,14 +389,14 @@ class DefaultMediaRepository(
 
     override suspend fun updateDownload(id: UUID, status: DownloadStatus, localFileName: String?) = queue.send {
         change(false) {
-            val item = cache.get(id) ?: return@change
+            val item = cache.visible(id) ?: return@change
             if (cache.operation("download:$id") == null)
                 cache.put(item.copy(downloadStatus = status, localFileName = localFileName))
         }
     }
 
     override suspend fun open(session: Session) = queue.send {
-        val item = cache.get(session.id) ?: throw IOException("Запись удалена из медиатеки")
+        val item = cache.visible(session.id) ?: throw IOException("Запись удалена из медиатеки")
         if (item.generation != session.generation || item.localFileName != session.file ||
             item.downloadStatus != DownloadStatus.Completed) throw IOException("Скачанный файл недоступен")
         if (playing != session) {
@@ -386,7 +409,7 @@ class DefaultMediaRepository(
 
     override suspend fun checkpoint(event: Checkpoint) = queue.send {
         val s = event.session
-        if (playing == s && !ended && event.number > lastNumber) {
+        if (playing == s && (!ended || event.kind == PositionEvent.Replay) && event.number > lastNumber) {
             storePosition(s.id, s.file, if (event.ended) 0 else event.seconds, event.duration, s.generation)
             lastNumber = event.number
             ended = event.ended
@@ -399,7 +422,7 @@ class DefaultMediaRepository(
 
     private suspend fun storePosition(id: UUID, file: String, seconds: Int, duration: Int?, generation: Long?) {
         cache.transaction {
-            val item = cache.get(id) ?: return@transaction
+            val item = cache.visible(id) ?: return@transaction
             if (item.localFileName != file || generation != null && generation != item.generation) return@transaction
             val position = Position(seconds, duration ?: item.position.durationSeconds)
             if (position != item.position) cache.put(item.copy(position = position, positionVersion = cache.nextVersion()))

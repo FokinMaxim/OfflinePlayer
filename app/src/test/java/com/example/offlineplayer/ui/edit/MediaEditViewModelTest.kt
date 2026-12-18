@@ -99,7 +99,7 @@ class MediaEditViewModelTest {
         vm.save(a)
         assertTrue(editing(vm.state.value).isSaving)
 
-        assertEquals(MediaEditEvent.Saved, vm.events.first())
+        assertEquals(MediaEditState.Saved, vm.state.first { it == MediaEditState.Saved })
         assertEquals(a.id, repository.items.value.single().id)
         advanceUntilIdle()
         assertEquals(listOf(a.copy(downloadStatus = DownloadStatus.Downloading)), repository.items.value)

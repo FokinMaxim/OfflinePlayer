@@ -36,4 +36,12 @@ class PlaybackLibraryTest {
             file.delete()
         }
     }
+
+    @Test fun `controller error cannot be cleared by a late connection`() {
+        val connecting = PlaybackState.Connecting
+        val error = reducePlayback(connecting, PlaybackAction.Failure("Ошибка подключения"))
+        assertEquals(PlaybackState.Failed("Ошибка подключения", null), error)
+        assertSame(error, reducePlayback(error, PlaybackAction.Connected))
+        assertSame(error, reducePlayback(error, PlaybackAction.PlayerReady))
+    }
 }

@@ -32,7 +32,7 @@ import kotlinx.coroutines.flow.emptyFlow
  * ViewModel и навигацию не знает — получает состояние, поток событий и лямбды.
  *
  * Компонент:
- * - Вход: [state]; [events] (сохранено, ошибка); выбранный цвет [pickedColor].
+ * - Вход: [state]; [events] (ошибка); выбранный цвет [pickedColor].
  * - Выход: пиксели; [onSave]; [onClose] — при возврате, сохранении или отсутствии записи; [onPickColor].
  * - Конфигурация: нет.
  * - Зависимости: нет.
@@ -53,7 +53,6 @@ fun MediaEditDestination(
 
     ObserveEvents(events) { event ->
         when (event) {
-            MediaEditEvent.Saved -> onClose()
             is MediaEditEvent.ShowError -> snackbarHostState.showSnackbar(event.message)
         }
     }
@@ -74,7 +73,8 @@ fun MediaEditDestination(
         when (state) {
             MediaEditState.Loading -> Progress(Modifier.padding(innerPadding))
 
-            MediaEditState.NotFound -> {
+            MediaEditState.ReadFailed -> Text("Не удалось прочитать запись", Modifier.padding(innerPadding))
+            MediaEditState.Saved, MediaEditState.NotFound -> {
                 // Запись, которую просили открыть, исчезла: возвращаемся, а не открываем пустую форму.
                 LaunchedEffect(Unit) { onClose() }
                 Progress(Modifier.padding(innerPadding))

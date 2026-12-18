@@ -19,7 +19,7 @@ import com.example.offlineplayer.testing.FakeMediaRepository
 import com.example.offlineplayer.testing.FakeVideoDownloader
 import com.example.offlineplayer.testing.MainDispatcherRule
 import com.example.offlineplayer.testing.media
-import com.example.offlineplayer.ui.edit.MediaEditEvent
+import com.example.offlineplayer.ui.edit.MediaEditState
 import com.example.offlineplayer.ui.edit.MediaEditViewModel
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.ExperimentalCoroutinesApi
@@ -117,7 +117,7 @@ class LibraryViewModelTest {
         advanceUntilIdle()                                 // синхронизация при открытии прошла
         repository.failRefresh = true
 
-        vm.onAction(LibraryAction.RefreshRequested)
+        vm.onAction(LibraryAction.Refresh)
         assertTrue(vm.state.value.isRefreshing)
         advanceUntilIdle()
 
@@ -148,8 +148,8 @@ class LibraryViewModelTest {
         val vm = viewModel(repository)
         advanceUntilIdle()                                 // синхронизация при открытии
 
-        vm.onAction(LibraryAction.RefreshRequested)
-        vm.onAction(LibraryAction.RefreshRequested)
+        vm.onAction(LibraryAction.Refresh)
+        vm.onAction(LibraryAction.Refresh)
         advanceTimeBy(300)                                 // первое закончилось, второе ещё идёт
         assertTrue(vm.state.value.isRefreshing)
 
@@ -179,13 +179,13 @@ class LibraryViewModelTest {
         val vm = viewModel(repository)
         advanceUntilIdle()
 
-        vm.onAction(LibraryAction.DeleteClicked(a.id))
+        vm.onAction(LibraryAction.DeleteMedia(a.id))
         assertNull(vm.state.value.offer)
         advanceUntilIdle()
         assertEquals(listOf(b), repository.items.value)
         assertEquals(a.id, vm.state.value.offer?.id)
 
-        vm.onAction(LibraryAction.UndoDeleteClicked(requireNotNull(vm.state.value.offer).token))
+        vm.onAction(LibraryAction.UndoDelete(requireNotNull(vm.state.value.offer).token))
         advanceUntilIdle()
         assertEquals(listOf(b, a), vm.state.value.items)
         assertNull(vm.state.value.offer)
@@ -197,7 +197,7 @@ class LibraryViewModelTest {
         val vm = viewModel(repository)
         advanceUntilIdle()
 
-        vm.onAction(LibraryAction.DownloadClicked(a))
+        vm.onAction(LibraryAction.ToggleDownload(a))
         advanceUntilIdle()
         assertEquals(listOf(a.id), downloader.startedIds)
 
@@ -212,11 +212,11 @@ class LibraryViewModelTest {
         val vm = viewModel(repository)
         advanceUntilIdle()
 
-        vm.onAction(LibraryAction.DownloadClicked(a))
+        vm.onAction(LibraryAction.ToggleDownload(a))
         advanceUntilIdle()
 
         // Кнопку нажимают на той записи, что сейчас в списке: она уже в статусе «качается».
-        vm.onAction(LibraryAction.DownloadClicked(vm.state.value.items.single()))
+        vm.onAction(LibraryAction.ToggleDownload(vm.state.value.items.single()))
         advanceUntilIdle()
 
         assertEquals(listOf(a.id), downloader.canceledIds)
@@ -230,7 +230,7 @@ class LibraryViewModelTest {
         advanceUntilIdle()
         val file = File(downloadDirectory.apply { mkdirs() }, "${a.id}.mp4").apply { writeText("video") }
 
-        vm.onAction(LibraryAction.DeleteClicked(a.id))
+        vm.onAction(LibraryAction.DeleteMedia(a.id))
         advanceUntilIdle()
         assertTrue("отмена вернёт карточку — файл ещё нужен", file.exists())
 
@@ -276,7 +276,7 @@ class LibraryViewModelTest {
         advanceUntilIdle()
 
         editor.save(a)
-        assertEquals(MediaEditEvent.Saved, editor.events.first())
+        assertEquals(MediaEditState.Saved, editor.state.first { it == MediaEditState.Saved })
 
         assertEquals(listOf("a"), list.state.value.items.map { it.title })    // без «Обновить»
     }
@@ -286,10 +286,10 @@ class LibraryViewModelTest {
         val repository = FakeMediaRepository(listOf(video))
         val vm = viewModel(repository)
         advanceUntilIdle()
-        vm.onAction(LibraryAction.DeleteClicked(video.id))
+        vm.onAction(LibraryAction.DeleteMedia(video.id))
         advanceUntilIdle()
         repository.failSave = true
-        vm.onAction(LibraryAction.UndoDeleteClicked(requireNotNull(vm.state.value.offer).token))
+        vm.onAction(LibraryAction.UndoDelete(requireNotNull(vm.state.value.offer).token))
         advanceUntilIdle()
         assertTrue(repository.items.value.isEmpty())
         assertTrue(vm.state.value.items.isEmpty())
@@ -300,7 +300,7 @@ class LibraryViewModelTest {
         val repository = FakeMediaRepository(listOf(a)).apply { failDelete = true }
         val vm = viewModel(repository)
         advanceUntilIdle()
-        vm.onAction(LibraryAction.DeleteClicked(a.id))
+        vm.onAction(LibraryAction.DeleteMedia(a.id))
         advanceUntilIdle()
         assertEquals(listOf(a), vm.state.value.items)
         assertTrue(vm.state.value.offer == null)
@@ -310,8 +310,8 @@ class LibraryViewModelTest {
         val repository = FakeMediaRepository(listOf(a,b))
         val vm = viewModel(repository)
         advanceUntilIdle()
-        vm.onAction(LibraryAction.DeleteClicked(a.id))
-        vm.onAction(LibraryAction.DeleteClicked(b.id))
+        vm.onAction(LibraryAction.DeleteMedia(a.id))
+        vm.onAction(LibraryAction.DeleteMedia(b.id))
         advanceUntilIdle()
         repository.work.value = repository.work.value.filterNot { it.uid == a.id.toString() }
         advanceUntilIdle()

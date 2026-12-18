@@ -17,6 +17,7 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.filterNotNull
+import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.receiveAsFlow
@@ -51,17 +52,19 @@ sealed interface MediaEditState {
     data class Editing(
         val initial: SavedMedia?,
         val isSaving: Boolean = false,
-        val urlCheck: UrlCheck = UrlCheck.Idle
+        val urlCheck: UrlCheck = UrlCheck.Idle,
+        val revision: Long = 0,
+        val typedUrl: String? = null
     ) : MediaEditState
 
     /** Запись, которую просили открыть, не нашлась (например, её удалили). */
     data object NotFound : MediaEditState
+    data object Saved : MediaEditState
+    data object ReadFailed : MediaEditState
 }
 
 /** Разовые события экрана редактирования. */
 sealed interface MediaEditEvent {
-    /** Запись сохранена — экран можно закрывать. */
-    data object Saved : MediaEditEvent
 
     data class ShowError(val message: String) : MediaEditEvent
 }
@@ -70,12 +73,12 @@ sealed interface MediaEditEvent {
  * ViewModel экрана редактирования. Запись получает по id из репозитория, а не из списка
  * соседнего экрана: так редактор не зависит от того, успел ли загрузиться список.
  *
- * Экран закрывается только по событию [MediaEditEvent.Saved], то есть после того, как
+ * Экран закрывается только в состоянии [MediaEditState.Saved], то есть после того, как
  * завершена транзакция Room. При уходе с экрана отменяется только ожидание квитанции.
  *
  * Компонент:
  * - Вход: [mediaId] (из маршрута); вызовы [save] и [onUrlChanged].
- * - Выход: [state]; [events] — «сохранено» и ошибки.
+ * - Выход: [state]; [events] — разовые ошибки.
  * - Конфигурация: задержка проверки ссылки.
  * - Зависимости: [repository], [downloader].
  */
@@ -87,9 +90,6 @@ class MediaEditViewModel(
 
     private val log = LoggerFactory.getLogger(MediaEditViewModel::class.java)
 
-    /** Последнее, что набрали в поле ссылки. null — пользователь ещё ничего не вводил. */
-    private val typedUrl = MutableStateFlow<Pair<Long, String>?>(null)
-    private var revision = 0L
     private var createdId: UUID? = null
 
     private val _state = MutableStateFlow<MediaEditState>(
@@ -107,18 +107,20 @@ class MediaEditViewModel(
 
     /** Поле ссылки изменилось. Проверка пойдёт сама, когда пользователь перестанет печатать. */
     fun onUrlChanged(url: String) {
-        typedUrl.value = ++revision to url
-        // Прошлый ответ описывает уже не то, что в поле: убираем его сразу, не дожидаясь паузы.
-        _state.update { state ->
-            if (state is MediaEditState.Editing) state.copy(urlCheck = UrlCheck.Idle) else state
-        }
+        val editing = _state.value as? MediaEditState.Editing ?: return
+        val version = editing.revision + 1
+        dispatch(EditAction.ChangeUrl(version, url))
+    }
+
+    private fun dispatch(action: EditAction) {
+        _state.update { reduceEdit(it, action) }
     }
 
     fun save(media: SavedMedia) {
         val current = _state.value
         // Двойной тап по «Сохранить» не должен запустить второе сохранение.
         if (current !is MediaEditState.Editing || current.isSaving) return
-        _state.value = current.copy(isSaving = true)
+        dispatch(EditAction.Save)
 
         val intent = if (current.initial == null) {
             val id = createdId ?: media.id.also { createdId = it }
@@ -128,12 +130,13 @@ class MediaEditViewModel(
         viewModelScope.launch(CoroutineName("save-media")) {
             try {
                 receipt.await()
-                _events.send(MediaEditEvent.Saved)
+                dispatch(EditAction.Saved)
+            } catch (e: CancellationException) {
+                dispatch(EditAction.SaveFailed)
+                throw e
             } catch (e: IOException) {
                 log.warn("save {} failed", media.id, e)
-                _state.update { state ->
-                    if (state is MediaEditState.Editing) state.copy(isSaving = false) else state
-                }
+                dispatch(EditAction.SaveFailed)
                 _events.send(MediaEditEvent.ShowError(if (e is Conflict || e is Busy) e.message.orEmpty() else "Не удалось сохранить изменения"))
             }
         }
@@ -143,16 +146,16 @@ class MediaEditViewModel(
     @OptIn(ExperimentalCoroutinesApi::class)
     private fun checkTypedUrl() {
         viewModelScope.launch(CoroutineName("check-url")) {
-            typedUrl.filterNotNull()
+            state.map { value ->
+                val editing = value as? MediaEditState.Editing
+                editing?.typedUrl?.let { editing.revision to it }
+            }.distinctUntilChanged().filterNotNull()
                 .flatMapLatest { (version, url) ->
                     kotlinx.coroutines.delay(URL_CHECK_DELAY_MILLIS)
                     checkUrl(url).map { version to it }
                 }
                 .collect { (version, check) ->
-                    if (version != revision) return@collect
-                    _state.update { state ->
-                        if (state is MediaEditState.Editing) state.copy(urlCheck = check) else state
-                    }
+                    dispatch(EditAction.Checked(version, check))
                 }
         }
     }
@@ -190,12 +193,35 @@ class MediaEditViewModel(
 
     private fun load(id: UUID) {
         viewModelScope.launch(CoroutineName("load-media")) {
-            _state.value = try {
-                repository.getMedia(id)?.let { MediaEditState.Editing(initial = it) } ?: MediaEditState.NotFound
+            try {
+                dispatch(EditAction.Loaded(repository.getMedia(id)))
             } catch (e: IOException) {
                 log.warn("load {} failed", id, e)
-                MediaEditState.NotFound
+                dispatch(EditAction.ReadFailed)
             }
         }
+    }
+}
+
+internal sealed interface EditAction {
+    data class Loaded(val item: SavedMedia?) : EditAction
+    data object ReadFailed : EditAction
+    data class ChangeUrl(val revision: Long, val url: String) : EditAction
+    data class Checked(val revision: Long, val result: UrlCheck) : EditAction
+    data object Save : EditAction
+    data object Saved : EditAction
+    data object SaveFailed : EditAction
+}
+
+internal fun reduceEdit(state: MediaEditState, action: EditAction): MediaEditState {
+    val form = state as? MediaEditState.Editing
+    return when (action) {
+        is EditAction.Loaded -> action.item?.let { MediaEditState.Editing(it) } ?: MediaEditState.NotFound
+        EditAction.ReadFailed -> MediaEditState.ReadFailed
+        is EditAction.ChangeUrl -> form?.copy(typedUrl = action.url, revision = action.revision, urlCheck = UrlCheck.Idle) ?: state
+        is EditAction.Checked -> if (form?.revision == action.revision) form.copy(urlCheck = action.result) else state
+        EditAction.Save -> form?.copy(isSaving = true) ?: state
+        EditAction.Saved -> MediaEditState.Saved
+        EditAction.SaveFailed -> form?.copy(isSaving = false) ?: state
     }
 }

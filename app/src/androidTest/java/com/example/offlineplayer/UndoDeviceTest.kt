@@ -70,7 +70,8 @@ class UndoDeviceTest {
                 ui.onNode(hasText("Удалить") and hasAnyAncestor(hasAnyDescendant(hasText(title)) and hasClickAction()), useUnmergedTree = true).performClick()
             }
             ui.waitUntil(15_000) { shown("Отменить") }
-            Log.i("Undo01", "offer DAO=${row(title)}")
+            assertEquals(before.uid, row(title)?.uid)
+            ui.waitUntil(3000) { !shown(title) }
             if (InstrumentationRegistry.getArguments().getString("nearExpiry") == "true") {
                 val deadline = runBlocking { dao.pending() }.single { it.status == "offer" && it.uid == before.uid }.deadline
                 ui.waitUntil(6000) { deadline - System.currentTimeMillis() < 750 }
@@ -104,7 +105,7 @@ class UndoDeviceTest {
                 }
             }
             Log.i("UndoTrace", events.toString())
-            assertEquals(listOf("delete", "insert"), events)
+            assertTrue(events.isEmpty())
         } finally {
             sql.execSQL("DROP TRIGGER undo_i")
             sql.execSQL("DROP TRIGGER undo_d")

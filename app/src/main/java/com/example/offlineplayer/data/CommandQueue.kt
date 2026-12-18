@@ -4,6 +4,7 @@ import kotlinx.coroutines.*
 import kotlinx.coroutines.channels.Channel
 import java.io.IOException
 
+class FinalizeFailed(cause: IOException) : IOException("Не удалось завершить удаление. Повторим автоматически", cause)
 class MissingFile : IOException("Скачанный файл недоступен")
 class Busy : IOException("Очередь заполнена. Повторите действие")
 class Conflict(message: String = "Запись изменилась. Проверьте правку") : IOException(message)

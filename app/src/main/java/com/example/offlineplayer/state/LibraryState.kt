@@ -1,6 +1,10 @@
 package com.example.offlineplayer.state
 
 import com.example.offlineplayer.media.SavedMedia
+import com.example.offlineplayer.data.Attempt
+import com.example.offlineplayer.data.Intent
+import com.example.offlineplayer.data.SyncState
+import com.example.offlineplayer.media.Operation
 import java.util.UUID
 
 /**
@@ -19,13 +23,16 @@ data class LibraryState(
     val items: List<SavedMedia> = emptyList(),
     /** Кэш ещё не прочитан ни разу. */
     val isLoading: Boolean = false,
-    /** Идёт обновление с сервера; список при этом остаётся на экране. */
-    val isRefreshing: Boolean = false,
-    val offer: com.example.offlineplayer.media.Operation? = null,
-    val conflict: com.example.offlineplayer.media.Operation? = null,
+    /** Подтверждение ручного запроса может ожидать в очереди до начала HTTP. */
+    val awaitingRefresh: Boolean = false,
+    val hidden: Set<UUID> = emptySet(),
+    val offer: Operation? = null,
+    val conflict: Operation? = null,
     val waiting: Set<UUID> = emptySet(),
-    val command: com.example.offlineplayer.data.Intent? = null,
-    val sync: com.example.offlineplayer.data.SyncState = com.example.offlineplayer.data.SyncState.Idle,
+    val pending: List<Intent> = emptyList(),
+    val attempts: Map<UUID, Attempt> = emptyMap(),
+    val finalizing: Set<UUID> = emptySet(),
+    val sync: SyncState = SyncState.Idle,
     /**
      * Проценты идущих загрузок по id записи. Состояние экрана, а не медиатеки: на диск их
      * не пишут, после перезапуска их нет, а строка без процентов показывает просто статус.
@@ -33,4 +40,13 @@ data class LibraryState(
     val progressById: Map<UUID, Int> = emptyMap(),
     /** Номер последнего запрошенного обновления; завершения с меньшим номером устарели. */
     val refreshRequestId: Int = 0
-)
+) {
+    val isRefreshing get() = awaitingRefresh || sync is SyncState.Running
+    val isBusy get() = pending.isNotEmpty() || finalizing.isNotEmpty() || isRefreshing
+    val availableUndo get() = offer?.takeUnless { Intent.Restore(it.token) in pending }
+    val visibleItems: List<SavedMedia>
+        get() {
+            val deleting = pending.filterIsInstance<Intent.Delete>().map { it.id }.toSet()
+            return items.filterNot { it.id in deleting || it.id in hidden || it.id in finalizing }
+        }
+}

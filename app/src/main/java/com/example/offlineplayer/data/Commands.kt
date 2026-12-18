@@ -39,7 +39,7 @@ class EditFields(before: SavedMedia, after: SavedMedia) {
 
 data class Attempt(val id: UUID, val generation: Long, val token: String)
 data class Session(val id: UUID, val generation: Long, val file: String, val token: String)
-enum class PositionEvent { Tick, Pause, Seek, Ended, Switch }
+enum class PositionEvent { Tick, Pause, Seek, Replay, Ended, Switch }
 data class Checkpoint(
     val session: Session,
     val number: Long,

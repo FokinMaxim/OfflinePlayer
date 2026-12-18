@@ -9,6 +9,7 @@ import java.io.IOException
  * об этом и говорит вторая половина фразы.
  */
 fun IOException.toSyncMessage(): String = when (this) {
+    is com.example.offlineplayer.data.FinalizeFailed,
     is com.example.offlineplayer.data.LegacyJournalError,
     is com.example.offlineplayer.data.MissingFile, is com.example.offlineplayer.data.Conflict,
     is com.example.offlineplayer.data.Busy -> message.orEmpty()

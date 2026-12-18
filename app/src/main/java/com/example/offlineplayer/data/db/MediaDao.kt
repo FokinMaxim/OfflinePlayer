@@ -31,7 +31,7 @@ interface MediaDao {
     suspend fun forget(token: String)
 
 
-    @Query("SELECT * FROM media")
+    @Query("SELECT * FROM media WHERE uid NOT IN (SELECT uid FROM operations WHERE status = 'offer')")
     fun observeAll(): Flow<List<MediaEntity>>
 
     @Query("SELECT * FROM media")
@@ -39,6 +39,9 @@ interface MediaDao {
 
     @Query("SELECT * FROM media WHERE uid = :uid")
     suspend fun getById(uid: String): MediaEntity?
+
+    @Query("SELECT * FROM media WHERE uid = :uid AND NOT EXISTS (SELECT 1 FROM operations WHERE uid = :uid AND status = 'offer')")
+    suspend fun visibleById(uid: String): MediaEntity?
 
     @Query("SELECT COUNT(*) FROM media")
     suspend fun count(): Int

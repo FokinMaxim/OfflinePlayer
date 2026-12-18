@@ -6,12 +6,12 @@ import java.io.IOException
 import java.util.UUID
 
 sealed interface LibraryAction {
-    data object CommandAccepted : LibraryAction
-    data object RefreshRequested : LibraryAction
-    data class DeleteClicked(val id: UUID, val token: String = UUID.randomUUID().toString()) : LibraryAction
-    data class UndoDeleteClicked(val token: String) : LibraryAction
+    data class OperationFinished(val intent: com.example.offlineplayer.data.Intent, val error: IOException?) : LibraryAction
+    data object Refresh : LibraryAction
+    data class DeleteMedia(val id: UUID, val token: String = UUID.randomUUID().toString()) : LibraryAction
+    data class UndoDelete(val token: String) : LibraryAction
     data class Resolve(val token: String, val keep: Boolean) : LibraryAction
-    data class DownloadClicked(val media: SavedMedia) : LibraryAction
+    data class ToggleDownload(val media: SavedMedia, val token: String = UUID.randomUUID().toString()) : LibraryAction
     data class LibraryChanged(val items: List<SavedMedia>) : LibraryAction
     data class WorkChanged(val tasks: List<Operation>) : LibraryAction
     data class SyncChanged(val state: SyncState) : LibraryAction

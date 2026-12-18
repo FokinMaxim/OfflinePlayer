@@ -29,27 +29,28 @@ class LibraryActionExecutorTest {
     fun `delete waits for the local commit`() {
         val before = LibraryState(items = listOf(b, a))
 
-        val after = executor.execute(before, LibraryAction.DeleteClicked(a.id))
+        val after = executor.execute(before, LibraryAction.DeleteMedia(a.id))
 
         assertEquals(before.items, after.items)
         assertNull(after.offer)
-        assertTrue(after.command is com.example.offlineplayer.data.Intent.Delete)
+        assertEquals(listOf(b), after.visibleItems)
+        assertTrue(after.pending.single() is com.example.offlineplayer.data.Intent.Delete)
     }
 
     @Test
     fun `delete of an unknown id leaves the state unchanged`() {
         val before = LibraryState(items = listOf(b, a))
 
-        assertSame(before, executor.execute(before, LibraryAction.DeleteClicked(UUID.randomUUID())))
+        assertSame(before, executor.execute(before, LibraryAction.DeleteMedia(UUID.randomUUID())))
     }
 
     @Test
     fun `undo does not optimistically restore a snapshot`() {
         val offer = com.example.offlineplayer.media.Operation("token", "offer", 1, b.id.toString())
         val before = LibraryState(items = listOf(c, a), offer = offer)
-        val after = executor.execute(before, LibraryAction.UndoDeleteClicked("token"))
+        val after = executor.execute(before, LibraryAction.UndoDelete("token"))
         assertEquals(before.items, after.items)
-        assertEquals(com.example.offlineplayer.data.Intent.Restore("token"), after.command)
+        assertEquals(com.example.offlineplayer.data.Intent.Restore("token"), after.pending.single())
     }
 
     @Test
@@ -73,7 +74,7 @@ class LibraryActionExecutorTest {
 
     @Test
     fun `refresh turns the indicator on and numbers the request`() {
-        val after = executor.execute(LibraryState(), LibraryAction.RefreshRequested)
+        val after = executor.execute(LibraryState(), LibraryAction.Refresh)
 
         assertTrue(after.isRefreshing)
         assertEquals(1, after.refreshRequestId)
@@ -81,14 +82,14 @@ class LibraryActionExecutorTest {
 
     @Test
     fun `finish of the latest refresh turns the indicator off`() {
-        val before = LibraryState(isRefreshing = true, refreshRequestId = 2)
+        val before = LibraryState(awaitingRefresh = true, refreshRequestId = 2)
 
         assertFalse(executor.execute(before, LibraryAction.RefreshFinished(2)).isRefreshing)
     }
 
     @Test
     fun `finish of a stale refresh is ignored`() {
-        val before = LibraryState(items = listOf(c), isRefreshing = true, refreshRequestId = 2)
+        val before = LibraryState(items = listOf(c), awaitingRefresh = true, refreshRequestId = 2)
 
         assertSame(before, executor.execute(before, LibraryAction.RefreshFinished(1)))
     }
@@ -96,7 +97,7 @@ class LibraryActionExecutorTest {
     @Test
     fun `stale undo cannot restore another token`() {
         val before = LibraryState(offer = com.example.offlineplayer.media.Operation("b", "offer", 1))
-        assertSame(before, executor.execute(before, LibraryAction.UndoDeleteClicked("a")))
+        assertSame(before, executor.execute(before, LibraryAction.UndoDelete("a")))
     }
 
     @Test
@@ -109,9 +110,21 @@ class LibraryActionExecutorTest {
     }
 
     @Test
-    fun `a click on the download button changes nothing by itself`() {
+    fun `download remembers the requested attempt until acknowledged`() {
         val before = LibraryState(items = listOf(a))
 
-        assertSame(before, executor.execute(before, LibraryAction.DownloadClicked(a)))
+        val after = executor.execute(before, LibraryAction.ToggleDownload(a))
+        assertTrue(after.pending.single() is com.example.offlineplayer.data.Intent.Start)
+        assertEquals(before, executor.execute(after, LibraryAction.OperationFinished(after.pending.single(), null)))
+    }
+
+    @Test fun `two quick toggles pause the exact pending attempt`() {
+        val before = LibraryState(items = listOf(a))
+        val start = executor.execute(before, LibraryAction.ToggleDownload(a))
+        val pause = executor.execute(start, LibraryAction.ToggleDownload(a))
+        val attempt = (start.pending.single() as com.example.offlineplayer.data.Intent.Start).attempt
+        assertEquals(com.example.offlineplayer.data.Intent.Pause(attempt), pause.pending.last())
+        val after = executor.execute(pause, LibraryAction.OperationFinished(start.pending.single(), null))
+        assertEquals(listOf(pause.pending.last()), after.pending)
     }
 }

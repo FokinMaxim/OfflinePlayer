@@ -37,6 +37,7 @@ internal class LibrarySync(
     private val legacy: PendingDeletions,
     private val clock: () -> Instant,
     private val scope: CoroutineScope,
+    private val computation: kotlin.coroutines.CoroutineContext,
     private val publish: suspend () -> Unit,
     private val report: (IOException) -> Unit
 ) {
@@ -119,14 +120,14 @@ internal class LibrarySync(
                     Batch(cache.loadAll().associateBy { it.id }, cache.pending(), cache.version())
                 }
             }
-            val objects = buildPatch(batch, remote.objects, deviceId)
+            val objects = withContext(computation) { buildPatch(batch, remote.objects, deviceId) }
             val reply = try {
                 api.sync(objects, remote.revision)
             } catch (e: OutdatedRevisionException) {
                 if (attempt == 2) throw e
                 return@repeat
             }
-            val decoded = reply.objects.mapNotNull { it.toSavedMediaOrNull() }.associateBy { it.id }
+            val decoded = withContext(computation) { reply.objects.mapNotNull { it.toSavedMediaOrNull() }.associateBy { it.id } }
             val returned = reply.objects.map { it.id }.toSet()
             queue.send {
                 check(active?.id == id)
@@ -149,7 +150,9 @@ internal class LibrarySync(
             if (op.status == "sourceConflict") throw Conflict("Выберите версию источника")
             if (op.status == "conflict" || op.status == "legacyJson") throw Conflict("Нужно разрешить конфликт переноса")
         }
+        val hidden = batch.operations.filter { it.status == "offer" }.map { it.uid }.toSet()
         for (item in batch.rows.values) {
+            if (item.id.toString() in hidden) continue
             val key = item.id.toString()
             val original = result[key]
             val other = original?.toSavedMediaOrNull()

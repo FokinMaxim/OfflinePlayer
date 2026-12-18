@@ -30,6 +30,7 @@ class RoomMediaCache(
 
     override suspend fun loadAll() = access { dao.getAll().mapNotNull { it.toSavedMediaOrNull() } }
     override suspend fun get(id: UUID) = access { dao.getById(id.toString())?.toSavedMediaOrNull() }
+    override suspend fun visible(id: UUID) = access { dao.visibleById(id.toString())?.toSavedMediaOrNull() }
     override suspend fun saveAll(items: List<SavedMedia>) = access { dao.replaceAll(items.map { it.toEntity() }) }
     override suspend fun put(media: SavedMedia) = access { dao.upsert(media.toEntity()) }
     override suspend fun delete(id: UUID) = access { dao.deleteById(id.toString()) > 0 }

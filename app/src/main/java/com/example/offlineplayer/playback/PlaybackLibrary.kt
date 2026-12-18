@@ -109,9 +109,12 @@ class PlaybackLibrary(
     }
 
     fun save(token: String, millis: Long, duration: Int?, kind: PositionEvent) {
-        val session = current?.takeIf { it.token == token && !ended } ?: return
+        val session = current?.takeIf { it.token == token } ?: return
+        if (ended && kind != PositionEvent.Seek) return
+        // Только явная перемотка начинает следующий просмотр той же сессии Media3.
+        val eventKind = if (ended) PositionEvent.Replay else kind
         ended = kind == PositionEvent.Ended
-        val event = Checkpoint(session, ++number, (millis.coerceAtLeast(0) / 1000).toInt(), duration, kind)
+        val event = Checkpoint(session, ++number, (millis.coerceAtLeast(0) / 1000).toInt(), duration, eventKind)
         val tail = positions.lastOrNull()?.first
         val ack = if (kind == PositionEvent.Tick && tail?.kind == PositionEvent.Tick && tail.session == session)
             positions.removeLast().second else CompletableDeferred<Unit>()
